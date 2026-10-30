@@ -606,7 +606,7 @@ func decodeEntryInto(b []byte, keyBuf, valBuf []byte) (core.Entry, int) {
 		return core.Entry{}, 0
 	}
 	pos += n
-	if pos+int(kl) > len(b) {
+	if kl > uint64(len(b)-pos) {
 		return core.Entry{}, 0
 	}
 	keyBuf = append(keyBuf[:0], b[pos:pos+int(kl)]...)
@@ -626,7 +626,7 @@ func decodeEntryInto(b []byte, keyBuf, valBuf []byte) (core.Entry, int) {
 		return core.Entry{}, 0
 	}
 	pos += n
-	if pos+int(vl) > len(b) {
+	if vl > uint64(len(b)-pos) {
 		return core.Entry{}, 0
 	}
 	valBuf = append(valBuf[:0], b[pos:pos+int(vl)]...)
@@ -642,7 +642,7 @@ func decodeEntry(b []byte) (core.Entry, int) {
 		return core.Entry{}, 0
 	}
 	pos += n
-	if pos+int(kl) > len(b) {
+	if kl > uint64(len(b)-pos) {
 		return core.Entry{}, 0
 	}
 	key := append([]byte(nil), b[pos:pos+int(kl)]...)
@@ -662,7 +662,7 @@ func decodeEntry(b []byte) (core.Entry, int) {
 		return core.Entry{}, 0
 	}
 	pos += n
-	if pos+int(vl) > len(b) {
+	if vl > uint64(len(b)-pos) {
 		return core.Entry{}, 0
 	}
 	val := append([]byte(nil), b[pos:pos+int(vl)]...)
