@@ -4,7 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"flint/internal/core"
+	"gitlab.com/emperormk01/flint/internal/core"
 )
 
 func TestAppendReplayRoundTrip(t *testing.T) {

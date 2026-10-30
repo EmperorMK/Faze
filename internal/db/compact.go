@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"flint/internal/core"
-	"flint/internal/sst"
+	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/flint/internal/sst"
 )
 
 // runCompaction checks each level against its file-count trigger and

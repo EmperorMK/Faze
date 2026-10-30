@@ -14,10 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"flint/internal/core"
-	"flint/internal/memtable"
-	"flint/internal/sst"
-	"flint/internal/wal"
+	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/flint/internal/memtable"
+	"gitlab.com/emperormk01/flint/internal/sst"
+	"gitlab.com/emperormk01/flint/internal/wal"
 )
 
 // Options configures a database.

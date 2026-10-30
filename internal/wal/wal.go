@@ -32,7 +32,7 @@ import (
 	"syscall"
 	"time"
 
-	"flint/internal/core"
+	"gitlab.com/emperormk01/flint/internal/core"
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)

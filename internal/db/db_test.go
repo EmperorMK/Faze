@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"flint/internal/core"
+	"gitlab.com/emperormk01/flint/internal/core"
 )
 
 func openTest(t *testing.T, dir string, opts *Options) *DB {

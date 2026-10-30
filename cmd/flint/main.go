@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"flint/internal/db"
+	"gitlab.com/emperormk01/flint/internal/db"
 )
 
 func main() {

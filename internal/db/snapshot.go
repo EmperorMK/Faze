@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 
-	"flint/internal/core"
-	"flint/internal/memtable"
+	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/flint/internal/memtable"
 )
 
 // Snapshot pins a read view at a fixed sequence number. Hold it while
