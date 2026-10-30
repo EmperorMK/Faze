@@ -1,0 +1,205 @@
+package db
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"flint/internal/core"
+	"flint/internal/memtable"
+)
+
+// Snapshot pins a read view at a fixed sequence number. Hold it while
+// iterating to keep compaction from garbage-collecting versions you can
+// still see. Release it as soon as you are done.
+type Snapshot struct {
+	db  *DB
+	seq uint64
+	once sync.Once
+}
+
+// Seq returns the snapshot's read sequence.
+func (s *Snapshot) Seq() uint64 { return s.seq }
+
+// Get reads a key as of the snapshot.
+func (s *Snapshot) Get(key []byte) ([]byte, error) {
+	e, ok := s.db.getEntry(key, s.seq)
+	if !ok || e.IsTomb() {
+		return nil, ErrNotFound
+	}
+	return e.Value, nil
+}
+
+// Scan lists live entries in [start, end] as of the snapshot.
+func (s *Snapshot) Scan(start, end []byte) ([]core.Entry, error) {
+	return s.db.scanRange(start, end, s.seq)
+}
+
+// Release unpins the snapshot, allowing compaction to reclaim versions
+// older than it.
+func (s *Snapshot) Release() {
+	s.once.Do(func() {
+		s.db.snapMu.Lock()
+		defer s.db.snapMu.Unlock()
+		for i, x := range s.db.snaps {
+			if x == s.seq {
+				s.db.snaps = append(s.db.snaps[:i], s.db.snaps[i+1:]...)
+				return
+			}
+		}
+	})
+}
+
+// NewSnapshot pins a snapshot at the current visible sequence.
+func (d *DB) NewSnapshot() *Snapshot {
+	d.snapMu.Lock()
+	defer d.snapMu.Unlock()
+	seq := d.visibleSeq.Load()
+	s := &Snapshot{db: d, seq: seq}
+	d.snaps = append(d.snaps, seq)
+	return s
+}
+
+// minActiveSeq returns the oldest active snapshot sequence, or the
+// current visible sequence when none are open.
+func (d *DB) minActiveSeq() uint64 {
+	d.snapMu.Lock()
+	defer d.snapMu.Unlock()
+	min := d.visibleSeq.Load()
+	for _, s := range d.snaps {
+		if s < min {
+			min = s
+		}
+	}
+	return min
+}
+
+// compactMu serializes compaction runs.
+func (d *DB) compactMu()   { d.compactLock.Lock() }
+func (d *DB) compactUn()   { d.compactLock.Unlock() }
+
+// Backup copies a consistent point-in-time image of the database into
+// dstDir. It drains the memtables first so the backup is pure SSTables
+// plus a manifest, then copies every referenced file.
+func (d *DB) Backup(dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	// Block compaction for the whole backup so no SST file disappears
+	// between listing and copying.
+	d.compactLock.Lock()
+	defer d.compactLock.Unlock()
+	d.flushOldest() // drain immutable memtables
+	// Rotate and flush the live memtable too: the backup then needs no WAL.
+	d.mu.Lock()
+	d.imms = append([]*memtable.Memtable{d.mem}, d.imms...)
+	d.mem = memtable.New()
+	d.mu.Unlock()
+	d.flushOldest()
+	d.mu.RLock()
+	files := make([]string, 0, 16)
+	for _, fs := range d.levels {
+		files = append(files, fs...)
+	}
+	maxSeq := d.manifest.MaxSeq
+	lvCopy := cloneLevels(d.levels)
+	d.mu.RUnlock()
+	for _, f := range files {
+		src, err := os.Open(filepath.Join(d.opts.Dir, f))
+		if err != nil {
+			return err
+		}
+		dst, err := os.Create(filepath.Join(dstDir, f))
+		if err != nil {
+			src.Close()
+			return err
+		}
+		if _, err := io.Copy(dst, src); err != nil {
+			src.Close()
+			dst.Close()
+			return err
+		}
+		if err := dst.Sync(); err != nil {
+			src.Close()
+			dst.Close()
+			return err
+		}
+		src.Close()
+		dst.Close()
+	}
+	bm := &manifest{Version: 1, NextFileID: 0, Levels: lvCopy, MaxSeq: maxSeq}
+	return writeManifest(dstDir, bm)
+}
+
+// Restore copies a backup directory into a fresh database directory and
+// opens it.
+func Restore(backupDir, dbDir string, opts Options) (*DB, error) {
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		return nil, err
+	}
+	ents, err := os.ReadDir(backupDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			return nil, fmt.Errorf("flint: unexpected dir in backup: %s", e.Name())
+		}
+		b, err := os.ReadFile(filepath.Join(backupDir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(dbDir, e.Name()), b, 0o644); err != nil {
+			return nil, err
+		}
+	}
+	opts.Dir = dbDir
+	return Open(opts)
+}
+
+// getEntryBelow resolves a key across SST levels only (no memtables).
+func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	files := append([]string(nil), d.levels[0]...)
+	sortFilesDesc(files)
+	for _, f := range files {
+		r, err := d.reader(f)
+		if err != nil {
+			continue
+		}
+		if e, ok, _ := r.Get(key, at); ok {
+			return e, true
+		}
+	}
+	for lv := 1; lv < len(d.levels); lv++ {
+		for _, f := range d.levels[lv] {
+			r, err := d.reader(f)
+			if err != nil {
+				continue
+			}
+			if e, ok, _ := r.Get(key, at); ok {
+				return e, true
+			}
+		}
+	}
+	return core.Entry{}, false
+}
+
+func sortFilesDesc(files []string) {
+	for i := 1; i < len(files); i++ {
+		for j := i; j > 0 && files[j] > files[j-1]; j-- {
+			files[j], files[j-1] = files[j-1], files[j]
+		}
+	}
+}
+
+func cloneLevels(l [][]string) [][]string {
+	out := make([][]string, len(l))
+	for i, f := range l {
+		out[i] = append([]string(nil), f...)
+	}
+	return out
+}

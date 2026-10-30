@@ -1,0 +1,707 @@
+// Package sst implements on-disk sorted-string tables.
+//
+// File layout:
+//
+//	[data block 0][crc4][data block 1][crc4]...[index block][crc4][footer]
+//
+// Each data block holds a run of entries sorted by (key asc, seq desc).
+// The index block maps every block to its last key, offset and size.
+// The footer carries magic, version, counts and the index offset.
+package sst
+
+import (
+	"syscall"
+
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"os"
+	"sort"
+	"sync"
+
+	"flint/internal/core"
+)
+
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+var magic = [8]byte{'F', 'L', 'I', 'N', 'T', 'S', 'S', 'T'}
+
+const (
+	version    = 2
+	footerSize = 8 + 8*7 // magic + version/index/count/seqs/bloom offsets
+)
+
+// bloomBitsPerKey is the bloom filter size: ~1% false positives.
+const bloomBitsPerKey = 10
+
+// indexEntry locates one data block.
+type indexEntry struct {
+	lastKey []byte
+	offset  int64
+	size    uint32
+}
+
+// Writer builds a single SST file. Entries must be added in
+// core.Compare order (key asc, seq desc).
+type Writer struct {
+	f         *os.File
+	blockSize int
+	buf       []byte
+	index     []indexEntry
+	count     uint64
+	minSeq    uint64
+	maxSeq    uint64
+	first     bool
+	prevKey   []byte
+	hashes    []uint64 // one hash per distinct key, for the bloom filter
+	firstKey  []byte
+	offset    int64
+	err       error
+}
+
+// NewWriter opens path for writing.
+func NewWriter(path string, blockSize int) (*Writer, error) {
+	if blockSize <= 0 {
+		blockSize = 4096
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Writer{f: f, blockSize: blockSize, first: true, minSeq: ^uint64(0)}, nil
+}
+
+// Add appends one entry.
+func (w *Writer) Add(e core.Entry) {
+	if w.err != nil {
+		return
+	}
+	if w.first {
+		w.first = false
+	} else if core.Compare(e, core.Entry{Key: w.prevKey}) < 0 {
+		w.err = errors.New("sst: entries added out of order")
+		return
+	}
+	newKey := w.first || !bytesEqual(w.prevKey, e.Key)
+	w.prevKey = append(w.prevKey[:0], e.Key...)
+	if newKey {
+		w.hashes = append(w.hashes, hashKey(e.Key))
+		if w.firstKey == nil {
+			w.firstKey = append([]byte(nil), e.Key...)
+		}
+	}
+
+	// Per-entry encoding: klen, key, kind, seq, vlen, value.
+	start := len(w.buf)
+	w.buf = binary.AppendUvarint(w.buf, uint64(len(e.Key)))
+	w.buf = append(w.buf, e.Key...)
+	w.buf = append(w.buf, e.Kind)
+	w.buf = binary.AppendUvarint(w.buf, e.Seq)
+	w.buf = binary.AppendUvarint(w.buf, uint64(len(e.Value)))
+	w.buf = append(w.buf, e.Value...)
+
+	w.count++
+	if e.Seq < w.minSeq {
+		w.minSeq = e.Seq
+	}
+	if e.Seq > w.maxSeq {
+		w.maxSeq = e.Seq
+	}
+	if len(w.buf) >= w.blockSize {
+		w.flushBlock(start, e.Key)
+	}
+}
+
+// flushBlock writes the buffered block and records it in the index.
+// lastKey is the key of the block's final entry.
+func (w *Writer) flushBlock(lastEntryStart int, lastKey []byte) {
+	_ = lastEntryStart
+	payload := w.buf
+	out := make([]byte, 0, len(payload)+8)
+	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(payload, crcTable))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(payload)))
+	out = append(out, payload...)
+	if _, err := w.f.Write(out); err != nil {
+		w.err = err
+		return
+	}
+	blk := make([]byte, len(lastKey))
+	copy(blk, lastKey)
+	w.index = append(w.index, indexEntry{lastKey: blk, offset: w.offset, size: uint32(len(out))})
+	w.offset += int64(len(out))
+	w.buf = w.buf[:0]
+}
+
+// Finish writes index + footer, syncs and closes the file.
+func (w *Writer) Finish() error {
+	if w.err != nil {
+		w.f.Close()
+		return w.err
+	}
+	// Flush any partial trailing block; the trailing entry's key is the
+	// block's last key, so track it as we go. Rebuild: we stored prevKey
+	// but need the key at block end; decode it from buf while writing.
+	if len(w.buf) > 0 {
+		// decode last entry's key from the buffer tail
+		k, err := lastKeyInBlock(w.buf)
+		if err != nil {
+			w.f.Close()
+			return err
+		}
+		w.flushBlock(0, k)
+	}
+	// Index block: count, then keys, then offset/size pairs.
+	idx := binary.AppendUvarint(make([]byte, 0, 64*len(w.index)), uint64(len(w.index)))
+	var offsets []byte
+	for _, ie := range w.index {
+		idx = binary.AppendUvarint(idx, uint64(len(ie.lastKey)))
+		idx = append(idx, ie.lastKey...)
+	}
+	for _, ie := range w.index {
+		offsets = binary.LittleEndian.AppendUint64(offsets, uint64(ie.offset))
+		offsets = binary.LittleEndian.AppendUint32(offsets, ie.size)
+	}
+	idx = append(idx, offsets...)
+	idxOut := make([]byte, 0, len(idx)+8)
+	idxOut = binary.LittleEndian.AppendUint32(idxOut, crc32.Checksum(idx, crcTable))
+	idxOut = binary.LittleEndian.AppendUint32(idxOut, uint32(len(idx)))
+	idxOut = append(idxOut, idx...)
+	indexOffset := uint64(w.offset)
+	if _, err := w.f.Write(idxOut); err != nil {
+		w.f.Close()
+		return err
+	}
+	w.offset += int64(len(idxOut))
+
+	// Bloom filter over the file's distinct keys.
+	var bloomOffset uint64
+	var bloomLen uint64
+	if len(w.hashes) > 0 {
+		bloom := buildBloom(w.hashes)
+		bout := make([]byte, 0, len(bloom)+8)
+		bout = binary.LittleEndian.AppendUint32(bout, crc32.Checksum(bloom, crcTable))
+		bout = binary.LittleEndian.AppendUint32(bout, uint32(len(bloom)))
+		bout = append(bout, bloom...)
+		bloomOffset = uint64(w.offset)
+		if _, err := w.f.Write(bout); err != nil {
+			w.f.Close()
+			return err
+		}
+		w.offset += int64(len(bout))
+		bloomLen = uint64(len(bloom))
+	}
+
+	foot := make([]byte, 0, footerSize)
+	foot = append(foot, magic[:]...)
+	foot = binary.LittleEndian.AppendUint64(foot, version)
+	foot = binary.LittleEndian.AppendUint64(foot, indexOffset)
+	foot = binary.LittleEndian.AppendUint64(foot, w.count)
+	foot = binary.LittleEndian.AppendUint64(foot, w.minSeq)
+	foot = binary.LittleEndian.AppendUint64(foot, w.maxSeq)
+	foot = binary.LittleEndian.AppendUint64(foot, bloomOffset)
+	foot = binary.LittleEndian.AppendUint64(foot, bloomLen)
+	if _, err := w.f.Write(foot); err != nil {
+		w.f.Close()
+		return err
+	}
+	if err := w.f.Sync(); err != nil {
+		w.f.Close()
+		return err
+	}
+	if err := w.f.Close(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// hashKey is FNV-1a over the key bytes.
+func hashKey(key []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range key {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
+}
+
+// buildBloom lays out a filter: [k][bits] with double hashing.
+func buildBloom(hashes []uint64) []byte {
+	n := len(hashes)
+	bits := n * bloomBitsPerKey
+	if bits < 64 {
+		bits = 64
+	}
+	nbytes := (bits + 7) / 8
+	f := make([]byte, nbytes)
+	const k = 6
+	for _, h := range hashes {
+		h1, h2 := h, h*0x9E3779B97F4A7C15|1
+		for i := 0; i < k; i++ {
+			idx := (h1 + uint64(i)*h2) % uint64(len(f)*8)
+			f[idx/8] |= 1 << (idx % 8)
+		}
+	}
+	out := make([]byte, 0, nbytes+2)
+	out = binary.AppendUvarint(out, k)
+	out = append(out, f...)
+	return out
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// lastKeyInBlock decodes the final entry's key from a data block buffer.
+func lastKeyInBlock(b []byte) ([]byte, error) {
+	var k []byte
+	var seq uint64
+	var vlen uint64
+	pos := 0
+	for pos < len(b) {
+		kl, n := binary.Uvarint(b[pos:])
+		if n <= 0 {
+			return nil, errors.New("sst: bad block")
+		}
+		pos += n + int(kl)
+		pos++ // kind
+		seq, n = binary.Uvarint(b[pos:])
+		pos += n
+		vlen, n = binary.Uvarint(b[pos:])
+		pos += n + int(vlen)
+		if pos > len(b) {
+			return nil, errors.New("sst: bad block tail")
+		}
+	}
+	// re-decode last key
+	pos = 0
+	for {
+		kl, n := binary.Uvarint(b[pos:])
+		kstart := pos + n
+		next := kstart + int(kl) + 1
+		_, n2 := binary.Uvarint(b[next:])
+		next += n2
+		vl, n3 := binary.Uvarint(b[next:])
+		next += n3 + int(vl)
+		if next >= len(b) {
+			return append([]byte(nil), b[kstart:kstart+int(kl)]...), nil
+		}
+		_ = k
+		_ = seq
+		_ = vlen
+		pos = next
+	}
+}
+
+// Reader reads one SST file. Index is memory-resident; blocks are read
+// on demand with a tiny cache.
+type Reader struct {
+	f       *os.File
+	mm      []byte // whole file mapped read-only; blocks are subslices
+	index   []indexEntry
+	count   uint64
+	minSeq  uint64
+	maxSeq  uint64
+	mu      sync.Mutex
+	checked map[int64]bool // block offsets already crc-verified
+	maxSeqInFile uint64
+	bloom      []byte // lazily loaded bloom payload (k byte + bits)
+	bloomOff   int64
+	bloomLen   uint64
+	firstKey   []byte
+}
+
+// Open opens an SST file for reading.
+func Open(path string) (*Reader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	size := st.Size()
+	if size < footerSize {
+		f.Close()
+		return nil, fmt.Errorf("sst: %s too small", path)
+	}
+	// Map the whole file: blocks are served as subslices with zero
+	// copying, and the OS page cache is the block cache.
+	mm, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("sst: %s mmap: %w", path, err)
+	}
+	foot := mm[size-footerSize:]
+	for i := 0; i < 8; i++ {
+		if foot[i] != magic[i] {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s bad magic", path)
+		}
+	}
+	ver := binary.LittleEndian.Uint64(foot[8:16])
+	indexOffset := binary.LittleEndian.Uint64(foot[16:24])
+	count := binary.LittleEndian.Uint64(foot[24:32])
+	minSeq := binary.LittleEndian.Uint64(foot[32:40])
+	maxSeq := binary.LittleEndian.Uint64(foot[40:48])
+	var bloomOff int64
+	var bloomLen uint64
+	if ver >= 2 {
+		bloomOff = int64(binary.LittleEndian.Uint64(foot[48:56]))
+		bloomLen = binary.LittleEndian.Uint64(foot[56:64])
+	}
+	indexPayload, err := checksummedFrom(mm, int64(indexOffset))
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("sst: %s index: %w", path, err)
+	}
+	// decode index
+	pos := 0
+	count, n := binary.Uvarint(indexPayload[pos:])
+	if n <= 0 {
+		f.Close()
+		return nil, fmt.Errorf("sst: %s bad index", path)
+	}
+	pos += n
+	var keys [][]byte
+	var metas []indexEntry
+	for i := uint64(0); i < count; i++ {
+		kl, n := binary.Uvarint(indexPayload[pos:])
+		if n <= 0 || pos+int(kl) > len(indexPayload) {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s bad index", path)
+		}
+		pos += n
+		key := append([]byte(nil), indexPayload[pos:pos+int(kl)]...)
+		pos += int(kl)
+		keys = append(keys, key)
+	}
+	// offsets+sizes follow
+	for _, k := range keys {
+		if len(indexPayload)-pos < 12 {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s short index tail", path)
+		}
+		off := binary.LittleEndian.Uint64(indexPayload[pos:])
+		sz := binary.LittleEndian.Uint32(indexPayload[pos+8:])
+		pos += 12
+		metas = append(metas, indexEntry{lastKey: k, offset: int64(off), size: sz})
+	}
+	return &Reader{f: f, mm: mm, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq,
+		bloomOff: bloomOff, bloomLen: bloomLen, checked: make(map[int64]bool)}, nil
+}
+
+// checksummedFrom validates and returns the payload of a crc-prefixed
+// block inside an mmap'd file.
+func checksummedFrom(mm []byte, off int64) ([]byte, error) {
+	if off < 0 || off+8 > int64(len(mm)) {
+		return nil, errors.New("sst: block out of range")
+	}
+	length := binary.LittleEndian.Uint32(mm[off+4 : off+8])
+	if off+8+int64(length) > int64(len(mm)) {
+		return nil, errors.New("sst: block out of range")
+	}
+	payload := mm[off+8 : off+8+int64(length)]
+	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(mm[off:off+4]) {
+		return nil, errors.New("sst: checksum mismatch")
+	}
+	return payload, nil
+}
+
+// MayContain reports whether the file's bloom filter says the key may be
+// present. Missing filter (old format) or filter error means "maybe".
+func (r *Reader) MayContain(key []byte) bool {
+	if r.bloomLen == 0 {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.bloom == nil {
+		p, err := readChecksummed(r.f, r.bloomOff)
+		if err != nil {
+			r.bloomLen = 0
+			return true
+		}
+		r.bloom = p
+	}
+	k := int(r.bloom[0])
+	f := r.bloom[1:]
+	if len(f)*8 == 0 || k <= 0 {
+		return true
+	}
+	h := hashKey(key)
+	h1, h2 := h, h*0x9E3779B97F4A7C15|1
+	nbits := uint64(len(f)) * 8
+	for i := 0; i < k; i++ {
+		idx := (h1 + uint64(i)*h2) % nbits
+		if f[idx/8]&(1<<(idx%8)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// FirstKey returns the file's smallest key (lazily decoded from block 0).
+func (r *Reader) FirstKey() []byte {
+	if r.firstKey != nil {
+		return r.firstKey
+	}
+	if len(r.index) == 0 {
+		return nil
+	}
+	b, err := r.Block(0)
+	if err != nil {
+		return nil
+	}
+	e, n := decodeEntry(b)
+	if n <= 0 {
+		return nil
+	}
+	r.mu.Lock()
+	r.firstKey = e.Key
+	r.mu.Unlock()
+	return e.Key
+}
+
+// readChecksummed reads a crc-prefixed block at off.
+func readChecksummed(f *os.File, off int64) ([]byte, error) {
+	var hdr [8]byte
+	if _, err := f.ReadAt(hdr[:], off); err != nil {
+		return nil, err
+	}
+	length := binary.LittleEndian.Uint32(hdr[4:8])
+	payload := make([]byte, length)
+	if _, err := f.ReadAt(payload, off+8); err != nil {
+		return nil, err
+	}
+	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(hdr[0:4]) {
+		return nil, errors.New("sst: checksum mismatch")
+	}
+	return payload, nil
+}
+
+// Close closes the file.
+func (r *Reader) Close() error {
+	if r.mm != nil {
+		syscall.Munmap(r.mm)
+		r.mm = nil
+	}
+	return r.f.Close()
+}
+
+// Count returns the number of entries.
+func (r *Reader) Count() uint64 { return r.count }
+
+// SeqRange returns min and max sequence numbers in the file.
+func (r *Reader) SeqRange() (uint64, uint64) { return r.minSeq, r.maxSeq }
+
+// FindBlock returns the index of the first block whose last key >= key.
+func (r *Reader) FindBlock(key []byte) int {
+	return sort.Search(len(r.index), func(i int) bool {
+		return core.Entry{Key: r.index[i].lastKey}.CompareKey(key) >= 0
+	})
+}
+
+// Block loads (and caches) block i's payload.
+func (r *Reader) Block(i int) ([]byte, error) {
+	ie := r.index[i]
+	r.mu.Lock()
+	seen := r.checked[ie.offset]
+	r.mu.Unlock()
+	if seen {
+		// Subslice straight into the mmap; crc was verified once.
+		off := ie.offset
+		length := binary.LittleEndian.Uint32(r.mm[off+4 : off+8])
+		return r.mm[off+8 : off+8+int64(length)], nil
+	}
+	b, err := checksummedFrom(r.mm, ie.offset)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if len(r.checked) > 4096 {
+		r.checked = make(map[int64]bool)
+	}
+	r.checked[ie.offset] = true
+	r.mu.Unlock()
+	return b, nil
+}
+
+// Get returns the newest version of key with seq <= at from this file.
+func (r *Reader) Get(key []byte, at uint64) (core.Entry, bool, error) {
+	i := r.FindBlock(key)
+	if i >= len(r.index) {
+		return core.Entry{}, false, nil
+	}
+	b, err := r.Block(i)
+	if err != nil {
+		return core.Entry{}, false, err
+	}
+	best, found := decodeGet(b, key, at)
+	return best, found, nil
+}
+
+// decodeGet scans a data block for key's newest version <= at.
+// decodeScratch is a reusable decode buffer pair.
+type decodeScratch struct {
+	key, val []byte
+}
+
+var scratchPool = sync.Pool{New: func() any { return new(decodeScratch) }}
+
+// decodeGet scans a block for key's newest version <= at, decoding into
+// pooled scratch buffers and copying only the winning entry.
+func decodeGet(b []byte, key []byte, at uint64) (core.Entry, bool) {
+	sc := scratchPool.Get().(*decodeScratch)
+	defer scratchPool.Put(sc)
+	var best core.Entry
+	found := false
+	pos := 0
+	for pos < len(b) {
+		e, n := decodeEntryInto(b[pos:], sc.key, sc.val)
+		if n <= 0 {
+			return core.Entry{}, false
+		}
+		sc.key, sc.val = e.Key, e.Value
+		pos += n
+		c := e.CompareKey(key)
+		if c < 0 {
+			continue
+		}
+		if c > 0 {
+			break
+		}
+		if e.Seq <= at && (!found || e.Seq > best.Seq) {
+			// Winner: copy out of the scratch buffers.
+			best.Key = append([]byte(nil), e.Key...)
+			best.Value = append([]byte(nil), e.Value...)
+			best.Seq, best.Kind = e.Seq, e.Kind
+			found = true
+		}
+	}
+	return best, found
+}
+
+// decodeEntryInto decodes one entry into reusable key/value buffers
+// (append semantics; the buffers grow as needed). The returned Entry
+// aliases the buffers and stays valid only until the next decode.
+func decodeEntryInto(b []byte, keyBuf, valBuf []byte) (core.Entry, int) {
+	pos := 0
+	kl, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return core.Entry{}, 0
+	}
+	pos += n
+	if pos+int(kl) > len(b) {
+		return core.Entry{}, 0
+	}
+	keyBuf = append(keyBuf[:0], b[pos:pos+int(kl)]...)
+	pos += int(kl)
+	if pos >= len(b) {
+		return core.Entry{}, 0
+	}
+	kind := b[pos]
+	pos++
+	seq, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return core.Entry{}, 0
+	}
+	pos += n
+	vl, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return core.Entry{}, 0
+	}
+	pos += n
+	if pos+int(vl) > len(b) {
+		return core.Entry{}, 0
+	}
+	valBuf = append(valBuf[:0], b[pos:pos+int(vl)]...)
+	pos += int(vl)
+	return core.Entry{Key: keyBuf, Value: valBuf, Seq: seq, Kind: kind}, pos
+}
+
+// decodeEntry decodes one entry; returns bytes consumed, or n<=0 on error.
+func decodeEntry(b []byte) (core.Entry, int) {
+	pos := 0
+	kl, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return core.Entry{}, 0
+	}
+	pos += n
+	if pos+int(kl) > len(b) {
+		return core.Entry{}, 0
+	}
+	key := append([]byte(nil), b[pos:pos+int(kl)]...)
+	pos += int(kl)
+	if pos >= len(b) {
+		return core.Entry{}, 0
+	}
+	kind := b[pos]
+	pos++
+	seq, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return core.Entry{}, 0
+	}
+	pos += n
+	vl, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return core.Entry{}, 0
+	}
+	pos += n
+	if pos+int(vl) > len(b) {
+		return core.Entry{}, 0
+	}
+	val := append([]byte(nil), b[pos:pos+int(vl)]...)
+	pos += int(vl)
+	return core.Entry{Key: key, Value: val, Seq: seq, Kind: kind}, pos
+}
+
+// Iter returns an iterator over the whole file (all versions).
+func (r *Reader) Iter() *BlockIter {
+	return &BlockIter{r: r, blockIdx: 0}
+}
+
+// SeekGE returns an iterator positioned BEFORE the first entry with
+// key >= start and seq <= at; the caller's first Next() yields it.
+func (r *Reader) SeekGE(start []byte, at uint64) (*BlockIter, error) {
+	it := &BlockIter{r: r, blockIdx: r.FindBlock(start)}
+	for {
+		if it.blockIdx >= len(r.index) {
+			return it, nil
+		}
+		b, err := r.Block(it.blockIdx)
+		if err != nil {
+			return nil, err
+		}
+		it.buf, it.pos = b, 0
+		for it.pos < len(it.buf) {
+			e, n := decodeEntryInto(it.buf[it.pos:], it.keyBuf, it.valBuf)
+			if n <= 0 {
+				return nil, errors.New("sst: bad block")
+			}
+			if e.CompareKey(start) >= 0 {
+				if e.Seq <= at {
+					return it, nil // pos already at the target
+				}
+				it.pos += n // version too new for this snapshot
+				continue
+			}
+			it.pos += n
+		}
+		it.blockIdx++ // block exhausted, move to the next one
+	}
+}

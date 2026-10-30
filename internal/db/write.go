@@ -1,0 +1,156 @@
+package db
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"flint/internal/core"
+	"flint/internal/memtable"
+	"flint/internal/sst"
+	"flint/internal/wal"
+)
+
+// commit applies an already-validated batch: WAL, memtable, visibility.
+// commitMu must be held.
+func (d *DB) commit(entries []core.Entry, seq uint64) error {
+	rec := wal.Record{Seq: seq}
+	for _, e := range entries {
+		rec.Entries = append(rec.Entries, e)
+	}
+	if err := d.wal.Append(rec); err != nil {
+		return fmt.Errorf("flint: wal append: %w", err)
+	}
+	d.mu.Lock()
+	for _, e := range rec.Entries {
+		d.mem.Put(e)
+	}
+	var rotated bool
+	if d.mem.SizeBytes() >= d.opts.MemTableSize {
+		// Rotate under the write lock: the full memtable becomes
+		// immutable and a fresh one takes new writes.
+		d.imms = append([]*memtable.Memtable{d.mem}, d.imms...)
+		d.mem = memtable.New()
+		rotated = true
+	}
+	d.mu.Unlock()
+	d.visibleSeq.Store(seq)
+	if rotated {
+		// Flush outside the write lock (this stalls writes briefly).
+		d.flushOldest()
+		d.maybeCompact()
+	}
+	return nil
+}
+
+// flushOldest writes the oldest immutable memtable to a new L0 SST.
+// Called without d.mu held (it takes read locks internally); flushMu
+// serializes flushes.
+func (d *DB) flushOldest() {
+	d.flushMu.Lock()
+	defer d.flushMu.Unlock()
+	for {
+		d.mu.Lock()
+		if len(d.imms) == 0 {
+			d.mu.Unlock()
+			return
+		}
+		oldest := d.imms[len(d.imms)-1]
+		name := d.nextFileID()
+		d.mu.Unlock()
+
+		if err := d.writeSST(name, oldest); err != nil {
+			fmt.Fprintf(os.Stderr, "flint: flush %s: %v\n", name, err)
+			return
+		}
+		d.mu.Lock()
+		// drop it from imms (it was flushed)
+		for i, m := range d.imms {
+			if m == oldest {
+				d.imms = append(d.imms[:i], d.imms[i+1:]...)
+				break
+			}
+		}
+		d.levels[0] = append([]string{name}, d.levels[0]...)
+		if os.Getenv("FLINT_TRACE") != "" {
+			fmt.Fprintf(os.Stderr, "TRACE flush name=%s immLen=%d\n", name, oldest.Len())
+		}
+		if err := d.saveManifestLocked(); err != nil {
+			d.mu.Unlock()
+			fmt.Fprintf(os.Stderr, "flint: manifest: %v\n", err)
+			return
+		}
+		d.mu.Unlock()
+		// WAL safe to empty once nothing is pending in memory.
+		d.mu.Lock()
+		pending := len(d.imms) > 0 || d.mem.SizeBytes() > 0
+		maxSeq := d.mem.MaxSeq()
+		d.mu.Unlock()
+		if !pending {
+			if err := d.wal.TruncateEmpty(); err != nil {
+				fmt.Fprintf(os.Stderr, "flint: wal truncate: %v\n", err)
+			}
+		}
+		_ = maxSeq
+	}
+}
+
+// writeSST materializes a memtable into a level-0 SST file.
+func (d *DB) writeSST(name string, m *memtable.Memtable) error {
+	path := filepath.Join(d.opts.Dir, name)
+	w, err := sst.NewWriter(path, d.opts.BlockSize)
+	if err != nil {
+		return err
+	}
+	it := m.Iter()
+	defer func() { it.Close() }()
+	for it.Next() { // Next()-first contract: the first call yields entry 1
+		w.Add(it.Entry())
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	if err := w.Finish(); err != nil {
+		return err
+	}
+	return syncDir(d.opts.Dir)
+}
+
+// saveManifestLocked persists the manifest. Caller holds d.mu.
+func (d *DB) saveManifestLocked() error {
+	// Publish live state into the manifest copy.
+	d.manifest.Levels = d.levels
+	d.manifest.NextFileID = d.fileID.Load()
+	if s := d.visibleSeq.Load(); s > d.manifest.MaxSeq {
+		d.manifest.MaxSeq = s
+	}
+	return writeManifest(d.opts.Dir, d.manifest)
+}
+
+// maybeCompact nudges the background compaction worker.
+func (d *DB) maybeCompact() {
+	select {
+	case d.compactCh <- struct{}{}:
+	default:
+	}
+}
+
+// compactionLoop runs until Close.
+func (d *DB) compactionLoop() {
+	defer d.compactWG.Done()
+	for {
+		select {
+		case <-d.compactStop:
+			return
+		case <-d.compactCh:
+			d.runCompaction()
+		}
+	}
+}
+
+// sortL0 orders L0 file names newest first (higher file id = newer).
+func sortL0(files []string) {
+	sort.Slice(files, func(i, j int) bool { return files[i] > files[j] })
+}
+

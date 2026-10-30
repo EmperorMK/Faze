@@ -1,0 +1,239 @@
+package db
+
+import (
+	"sort"
+	"sync"
+
+	"flint/internal/core"
+)
+
+// Txn is an optimistic (OCC) transaction with snapshot isolation.
+//
+// Reads snapshot the database at the transaction's start sequence and are
+// served from a local write buffer first. Commits validate every key the
+// transaction read or wrote against a per-key last-commit table: if any
+// of them moved since readSeq, Commit fails with ErrConflict and the
+// caller may retry. Commits are serialized, so a committed batch is
+// atomic in the WAL and visible at a single sequence number.
+type Txn struct {
+	db      *DB
+	readSeq uint64
+	writes  map[string]core.Entry // buffered writes (tombstones included)
+	reads   map[string]struct{}   // read set
+	mu      sync.Mutex
+	done    bool
+}
+
+// NewTxn starts a transaction at the current visible sequence. The
+// transaction registers its read point so compaction cannot garbage
+// collect versions it may still read and the conflict table cannot
+// forget commits it still needs to detect.
+func (d *DB) NewTxn() *Txn {
+	t := &Txn{
+		db:      d,
+		readSeq: d.visibleSeq.Load(),
+		writes:  make(map[string]core.Entry),
+		reads:   make(map[string]struct{}),
+	}
+	d.snapMu.Lock()
+	d.snaps = append(d.snaps, t.readSeq)
+	d.snapMu.Unlock()
+	return t
+}
+
+// unregister removes the transaction's read point.
+func (t *Txn) unregister() {
+	t.db.snapMu.Lock()
+	defer t.db.snapMu.Unlock()
+	for i, s := range t.db.snaps {
+		if s == t.readSeq {
+			t.db.snaps = append(t.db.snaps[:i], t.db.snaps[i+1:]...)
+			return
+		}
+	}
+}
+
+// buffer stages a write inside the transaction.
+func (t *Txn) buffer(key, value []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := core.Entry{Key: append([]byte(nil), key...), Value: append([]byte(nil), value...)}
+	if len(value) == 0 {
+		e.Kind = core.KindTomb
+	} else {
+		e.Kind = core.KindPut
+	}
+	t.writes[string(key)] = e
+}
+
+// Get reads a key with read-your-own-writes semantics.
+func (t *Txn) Get(key []byte) ([]byte, error) {
+	t.mu.Lock()
+	if e, ok := t.writes[string(key)]; ok {
+		t.reads[string(key)] = struct{}{}
+		t.mu.Unlock()
+		if e.IsTomb() {
+			return nil, ErrNotFound
+		}
+		return e.Value, nil
+	}
+	t.mu.Unlock()
+	t.db.mu.RLock()
+	var found bool
+	var e core.Entry
+	if x, ok := t.db.mem.Get(key, t.readSeq); ok {
+		e, found = x, true
+	}
+	if !found {
+		for _, m := range t.db.imms {
+			if x, ok := m.Get(key, t.readSeq); ok {
+				e, found = x, true
+				break
+			}
+		}
+	}
+	t.db.mu.RUnlock()
+	if !found {
+		var err error
+		e, found = t.db.getEntryBelow(key, t.readSeq)
+		if found {
+			_ = err
+		}
+	}
+	t.mu.Lock()
+	t.reads[string(key)] = struct{}{}
+	t.mu.Unlock()
+	if !found || e.IsTomb() {
+		return nil, ErrNotFound
+	}
+	return e.Value, nil
+}
+
+// Set stages a write.
+func (t *Txn) Set(key, value []byte) { t.buffer(key, value) }
+
+// Delete stages a tombstone.
+func (t *Txn) Delete(key []byte) { t.buffer(key, nil) }
+
+// Scan returns live entries in [start, end] merged with local writes.
+func (t *Txn) Scan(start, end []byte) ([]core.Entry, error) {
+	base, err := t.db.scanRange(start, end, t.readSeq)
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	merged := map[string]core.Entry{}
+	for _, e := range base {
+		merged[string(e.Key)] = e
+		t.reads[string(e.Key)] = struct{}{}
+	}
+	for k, e := range t.writes {
+		if e.IsTomb() {
+			delete(merged, k)
+			continue
+		}
+		if e.CompareKey([]byte(k)) != 0 {
+			e.Key = []byte(k)
+		}
+		if start != nil && e.CompareKey(start) < 0 {
+			continue
+		}
+		if end != nil && e.CompareKey(end) > 0 {
+			continue
+		}
+		merged[k] = e
+		t.reads[k] = struct{}{}
+	}
+	out := make([]core.Entry, 0, len(merged))
+	for _, e := range merged {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return core.Compare(out[i], out[j]) < 0 })
+	return out, nil
+}
+
+// Commit validates the read/write sets and, if clean, writes the batch.
+func (t *Txn) Commit() error {
+	t.mu.Lock()
+	if t.done {
+		t.mu.Unlock()
+		return ErrClosed
+	}
+	if len(t.writes) == 0 {
+		t.done = true
+		t.mu.Unlock()
+		t.unregister()
+		return nil // read-only
+	}
+	// Order writes deterministically.
+	keys := make([]string, 0, len(t.writes))
+	for k := range t.writes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	entries := make([]core.Entry, 0, len(keys))
+	for _, k := range keys {
+		entries = append(entries, t.writes[k])
+	}
+	readSet := make([]string, 0, len(t.reads))
+	for k := range t.reads {
+		readSet = append(readSet, k)
+	}
+	t.mu.Unlock()
+
+	t.db.commitMu.Lock()
+	defer t.db.commitMu.Unlock()
+	// First-committer-wins validation: any key this txn read or wrote
+	// that was committed by someone else after readSeq is a conflict.
+	for _, k := range keys {
+		if s, ok := t.db.conflicts[k]; ok && s > t.readSeq {
+			return ErrConflict
+		}
+	}
+	for _, k := range readSet {
+		if s, ok := t.db.conflicts[k]; ok && s > t.readSeq {
+			return ErrConflict
+		}
+	}
+	seq := t.db.seq.Add(1)
+	for i := range entries {
+		entries[i].Seq = seq
+	}
+	if err := t.db.commit(entries, seq); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		t.db.conflicts[string(e.Key)] = seq
+	}
+	t.db.pruneConflicts()
+	t.mu.Lock()
+	t.done = true
+	t.mu.Unlock()
+	t.unregister()
+	return nil
+}
+
+// Rollback discards the transaction.
+func (t *Txn) Rollback() {
+	t.mu.Lock()
+	t.done = true
+	t.writes = make(map[string]core.Entry)
+	t.mu.Unlock()
+	t.unregister()
+}
+
+// pruneConflicts drops conflict entries that can no longer matter: any
+// future transaction reads at seq >= the oldest active snapshot, so a
+// key last written at or before that seq can never conflict.
+func (d *DB) pruneConflicts() {
+	minSnap := d.minActiveSeq()
+	if minSnap == 0 {
+		return
+	}
+	for k, s := range d.conflicts {
+		if s <= minSnap {
+			delete(d.conflicts, k)
+		}
+	}
+}
