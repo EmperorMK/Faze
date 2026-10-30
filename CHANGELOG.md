@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a tombstone in the memtable no longer shadows incorrectly. `getEntry` treated a memtable delete as "not found" and kept searching older levels, so a key deleted in the newest data could read back its old value. Memtable lookups now return the tombstone itself and the level search stops there.
+- Fixed: `Scan` silently skipped sources that failed to open or seek; read errors now surface (`ErrCorrupt` included).
+- Added: error taxonomy (`ErrNotFound`, `ErrConflict`, `ErrClosed`, `ErrLocked`, `ErrCorrupt`), all wrappable with `errors.Is` end to end.
+- Added: defined WAL corruption policy (clean prefix, truncate tail, logged) with corruption tests.
+- Added: `Options.Logger` for recovery and compaction notices.
+- Added: WAL write backpressure (bounded pending-buffer cap, self-draining writers).
+- Added: close semantics — operations after `Close` return `ErrClosed` instead of crashing.
+- Added: randomized model-based equivalence test (100k ops vs reference map, reopen cycles, deterministic seed).
+
 ## v0.1.0 (2026-10-30)
 
 First tagged release.

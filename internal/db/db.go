@@ -4,7 +4,6 @@ package db
 
 import (
 	"syscall"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,6 +37,9 @@ type Options struct {
 	// other writers are already waiting, so they share one fsync instead
 	// of each paying its own. Costs latency, buys concurrent throughput.
 	GroupCommitDelay    time.Duration
+	// Logger receives operational notices (recovery events, compaction
+	// runs); nil means quiet.
+	Logger              Logger
 	WALBufferKB         int    // buffered WAL (sync off): flush at N KB or 50ms; 0 = write every commit
 	BlockSize           int    // SST data block size (default 4 KiB)
 	L0Trigger           int    // L0 files before L0->L1 compaction (default 4)
@@ -67,15 +69,18 @@ func (o *Options) fill() {
 	}
 }
 
-// ErrNotFound is returned by Get when a key has no live value.
-var ErrNotFound = errors.New("flint: key not found")
+// Logger receives operational notices such as recovery events and
+// compaction runs. A nil Logger means quiet.
+type Logger interface {
+	Printf(format string, args ...any)
+}
 
-// ErrConflict is returned by Txn.Commit under a write-write or read-write
-// conflict (optimistic concurrency, first committer wins).
-var ErrConflict = errors.New("flint: transaction conflict")
-
-// ErrClosed is returned after Close.
-var ErrClosed = errors.New("flint: database closed")
+// logf emits an operational notice when a Logger is configured.
+func (d *DB) logf(format string, args ...any) {
+	if d.opts.Logger != nil {
+		d.opts.Logger.Printf("flint: "+format, args...)
+	}
+}
 
 // DB is the engine handle.
 type DB struct {
@@ -140,7 +145,7 @@ func Open(opts Options) (*DB, error) {
 	// OS drops the lock if the process dies.
 	if err := fcntlLock(lf, syscall.F_WRLCK); err != nil {
 		lf.Close()
-		return nil, fmt.Errorf("flint: %s is already open by another process", opts.Dir)
+		return nil, fmt.Errorf("flint: %s: %w", opts.Dir, ErrLocked)
 	}
 	d.lockFile = lf
 
@@ -174,6 +179,7 @@ func Open(opts Options) (*DB, error) {
 			return nil, fmt.Errorf("flint: wal truncate: %w", err)
 		}
 	}
+		d.logf("recovery: wal corrupt tail truncated to %d bytes", good)
 	w, err := wal.Open(walPath, !opts.NoSync)
 	if opts.GroupCommitDelay > 0 {
 		w.SetGroupCommitDelay(opts.GroupCommitDelay)
@@ -247,6 +253,9 @@ func (d *DB) nextFileID() string {
 
 // Put stores a value (auto-committed transaction).
 func (d *DB) Put(key, value []byte) error {
+	if d.closed.Load() {
+		return ErrClosed
+	}
 	t := d.NewTxn()
 	t.buffer(key, value)
 	return t.Commit()
@@ -254,6 +263,9 @@ func (d *DB) Put(key, value []byte) error {
 
 // Delete writes a tombstone.
 func (d *DB) Delete(key []byte) error {
+	if d.closed.Load() {
+		return ErrClosed
+	}
 	t := d.NewTxn()
 	t.buffer(key, nil)
 	return t.Commit()
@@ -261,7 +273,13 @@ func (d *DB) Delete(key []byte) error {
 
 // Get returns the live value for key at the current visible sequence.
 func (d *DB) Get(key []byte) ([]byte, error) {
-	e, found := d.getEntry(key, d.visibleSeq.Load())
+	if d.closed.Load() {
+		return nil, ErrClosed
+	}
+	e, found, err := d.getEntry(key, d.visibleSeq.Load())
+	if err != nil {
+		return nil, err
+	}
 	if !found || e.IsTomb() {
 		return nil, ErrNotFound
 	}
@@ -269,16 +287,26 @@ func (d *DB) Get(key []byte) ([]byte, error) {
 }
 
 // getEntry resolves key at snapshot seq across memtable, immutable
-// memtables and levels (newest source wins).
-func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool) {
+// memtables and levels (newest source wins). Read errors from storage
+// (a corrupt table, an unopenable file) are returned, never silently
+// skipped: a miss on unreadable data would lie to the caller.
+func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	// A version in a newer source decides, tombstone included: a delete
+	// here shadows every older copy on lower levels.
 	if e, ok := d.mem.Get(key, at); ok {
-		return e, true
+		if e.IsTomb() {
+			return core.Entry{}, false, nil
+		}
+		return e, true, nil
 	}
 	for _, m := range d.imms {
 		if e, ok := m.Get(key, at); ok {
-			return e, true
+			if e.IsTomb() {
+				return core.Entry{}, false, nil
+			}
+			return e, true, nil
 		}
 	}
 	// L0: d.levels[0] is kept newest-first (flushes prepend; compaction
@@ -286,10 +314,12 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool) {
 	for _, f := range d.levels[0] {
 		r, err := d.reader(f)
 		if err != nil {
-			continue
+			return core.Entry{}, false, err
 		}
-		if e, ok, _ := r.Get(key, at); ok {
-			return e, true
+		if e, ok, err := r.Get(key, at); err != nil {
+			return core.Entry{}, false, err
+		} else if ok {
+			return e, true, nil
 		}
 	}
 	// Deeper levels: files do not overlap; range + bloom filters skip
@@ -298,7 +328,7 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool) {
 		for _, f := range d.levels[lv] {
 			r, err := d.reader(f)
 			if err != nil {
-				continue
+				return core.Entry{}, false, err
 			}
 			first := r.FirstKey()
 			if first != nil && (core.Entry{Key: key}).CompareKey(first) < 0 {
@@ -311,12 +341,14 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool) {
 			if !r.MayContain(key) {
 				continue
 			}
-			if e, ok, _ := r.Get(key, at); ok {
-				return e, true
+			if e, ok, err := r.Get(key, at); err != nil {
+				return core.Entry{}, false, err
+			} else if ok {
+				return e, true, nil
 			}
 		}
 	}
-	return core.Entry{}, false
+	return core.Entry{}, false, nil
 }
 
 // reader opens (and caches) an SST reader for a file in the DB dir.
@@ -341,6 +373,9 @@ func (d *DB) reader(name string) (*sst.Reader, error) {
 // Scan returns all live key/value pairs with key in [start, end] at the
 // current visible sequence. end == nil means unbounded.
 func (d *DB) Scan(start, end []byte) ([]core.Entry, error) {
+	if d.closed.Load() {
+		return nil, ErrClosed
+	}
 	at := d.visibleSeq.Load()
 	return d.scanRange(start, end, at)
 }
@@ -362,11 +397,13 @@ func (d *DB) scanRange(start, end []byte, at uint64) ([]core.Entry, error) {
 	for _, f := range l0 {
 		r, err := d.reader(f)
 		if err != nil {
-			continue
+			d.mu.RUnlock()
+			return nil, err
 		}
 		it, err := r.SeekGE(start, at)
 		if err != nil {
-			continue
+			d.mu.RUnlock()
+			return nil, err
 		}
 		srcs = append(srcs, &src{it: it, rank: rank})
 		rank++
@@ -375,17 +412,13 @@ func (d *DB) scanRange(start, end []byte, at uint64) ([]core.Entry, error) {
 		for _, f := range d.levels[lv] {
 			r, err := d.reader(f)
 			if err != nil {
-				if os.Getenv("FLINT_TRACE") != "" {
-					fmt.Fprintf(os.Stderr, "TRACE scan open %s err=%v\n", f, err)
-				}
-				continue
+				d.mu.RUnlock()
+				return nil, err
 			}
 			it, err := r.SeekGE(start, at)
 			if err != nil {
-				if os.Getenv("FLINT_TRACE") != "" {
-					fmt.Fprintf(os.Stderr, "TRACE scan seek %s err=%v\n", f, err)
-				}
-				continue
+				d.mu.RUnlock()
+				return nil, err
 			}
 			if os.Getenv("FLINT_TRACE") != "" {
 				minS, maxS := r.SeqRange()

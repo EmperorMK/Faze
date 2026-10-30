@@ -68,6 +68,9 @@ func (t *Txn) buffer(key, value []byte) {
 
 // Get reads a key with read-your-own-writes semantics.
 func (t *Txn) Get(key []byte) ([]byte, error) {
+	if t.db.closed.Load() {
+		return nil, ErrClosed
+	}
 	t.mu.Lock()
 	if e, ok := t.writes[string(key)]; ok {
 		t.reads[string(key)] = struct{}{}
@@ -155,6 +158,9 @@ func (t *Txn) Scan(start, end []byte) ([]core.Entry, error) {
 
 // Commit validates the read/write sets and, if clean, writes the batch.
 func (t *Txn) Commit() error {
+	if t.db.closed.Load() {
+		return ErrClosed
+	}
 	t.mu.Lock()
 	if t.done {
 		t.mu.Unlock()

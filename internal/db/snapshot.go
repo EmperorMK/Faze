@@ -25,7 +25,10 @@ func (s *Snapshot) Seq() uint64 { return s.seq }
 
 // Get reads a key as of the snapshot.
 func (s *Snapshot) Get(key []byte) ([]byte, error) {
-	e, ok := s.db.getEntry(key, s.seq)
+	e, ok, err := s.db.getEntry(key, s.seq)
+	if err != nil {
+		return nil, err
+	}
 	if !ok || e.IsTomb() {
 		return nil, ErrNotFound
 	}

@@ -8,7 +8,10 @@ A lightweight LSM key/value storage engine written from scratch in Go. Built to 
 - **Memtable + tiered SSTables.** Memtable flushes to level-0 SST files; compaction merges overlapping runs level by level and never drops a live key.
 - **Bloom filters on every SST** (v2 format). Point reads skip files that cannot hold the key before opening them.
 - **Fast read path.** SST blocks are read through `mmap` (zero copy) and entry decoding reuses pooled buffers instead of allocating per key. L0 lookups no longer sort files per get; deeper levels use range and bloom skips.
-- **Crash recovery.** The WAL is checksummed (CRC32) and replayed on open; directory entries are fsynced so a crash cannot lose a just-created file.
+- **Crash recovery with a defined corruption policy.** The WAL is checksummed (CRC32) and replayed as a clean prefix; an unreadable tail (torn write or garbage) is truncated away on open and the recovery is logged. A corrupt table never lies: reads that touch it fail loudly with `ErrCorrupt` instead of reporting a miss.
+- **Error taxonomy.** Sentinel errors (`ErrNotFound`, `ErrConflict`, `ErrClosed`, `ErrLocked`, `ErrCorrupt`) wrap through every layer, so callers branch with `errors.Is`.
+- **Bounded write buffering.** Pending unwritten WAL bytes are capped (32 MiB, or twice the buffered-mode threshold); a writer that hits the cap drains the queue itself instead of growing memory without bound.
+- **Operational logging.** `Options.Logger` receives recovery events and compaction runs; nil means quiet.
 - **Transactions.** Multi-key read/write transactions with write-write conflict detection; conflicting commits are rejected instead of applied.
 - **Snapshots and backup/restore.** Consistent point-in-time reads; single-file backup and restore.
 - **File locking.** One process at a time holds the data directory.
@@ -74,6 +77,25 @@ internal/db/      the engine: LSM levels, compaction, transactions,
 ```
 
 Write path: `Put` → WAL commit (batched, fsynced) → memtable → flush to L0 SST → tiered compaction. Read path: memtable → L0 → lower levels, with bloom filters and range skips pruning candidates before any block is touched.
+
+## Errors and recovery
+
+```go
+v, err := db.Get([]byte("user:1"))
+switch {
+case errors.Is(err, db.ErrNotFound):   // key has no live value
+case errors.Is(err, db.ErrCorrupt):    // a table failed its integrity check
+case errors.Is(err, db.ErrClosed):     // database was closed
+}
+```
+
+Corruption policy, tested by `internal/db/corrupt_test.go`:
+
+- **WAL**: replay stops at the first record that fails its CRC or its decode; everything from that point is treated as the corrupt tail and truncated on open. The recovered state is always a contiguous prefix of acknowledged writes (verified byte-for-byte by the tests, mid-file corruption included).
+- **SSTables**: a block that fails its CRC (or a file with a bad footer) makes `Get` and `Scan` return `ErrCorrupt` rather than a silent miss.
+- **Close semantics**: after `Close`, every operation returns `ErrClosed`; iterators and transactions check it too, so nothing touches unmapped memory after shutdown.
+
+The randomized model test (`internal/db/model_test.go`) replays 100k operations against a reference map with reopen cycles, deterministic seed, checking gets, scans and full state after recovery.
 
 ## Status
 

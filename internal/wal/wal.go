@@ -23,7 +23,6 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
@@ -59,6 +58,7 @@ type WAL struct {
 	buf     []byte // pending, not-yet-written bytes
 	spare   []byte // the buffer a finished cycle handed back, reused next cycle
 	flushAt int64  // buffered mode: signal the worker once buf grows this large (0 = signal every append)
+	maxBuf  int    // backpressure cap on pending unwritten bytes; a writer that hits it drains the queue itself
 	gcDelay time.Duration // group-commit window: when writers are already waiting, hold the fdatasync this long to let more pile in
 	q      chan chan error // durability requests, drained one batch at a time
 	wake   chan struct{}   // droppable "there is work" signal for the syncer
@@ -79,6 +79,7 @@ func Open(path string, sync bool) (*WAL, error) {
 		return nil, err
 	}
 	w := &WAL{f: f, path: path, size: st.Size(), sync: sync}
+	w.maxBuf = 32 << 20 // pending unwritten bytes cap: bounded memory under write pressure
 	w.q = make(chan chan error, 1024)
 	w.wake = make(chan struct{}, 1)
 	w.stop = make(chan struct{})
@@ -224,6 +225,21 @@ func fdatasync(f *os.File) error {
 // concurrent appends (group commit).
 func (w *WAL) Append(rec Record) error {
 	w.mu.Lock()
+	if w.werr != nil {
+		err := w.werr
+		w.mu.Unlock()
+		return err
+	}
+	// Backpressure: once pending unwritten bytes hit the cap, this
+	// writer drains the queue itself (a write-only cycle, no sync)
+	// instead of letting the buffer grow without bound.
+	if len(w.buf) >= w.maxBuf {
+		w.mu.Unlock()
+		if err := w.cycle(); err != nil {
+			return err
+		}
+		w.mu.Lock()
+	}
 	err := w.appendLocked(rec)
 	w.mu.Unlock()
 	if err != nil {
@@ -284,6 +300,9 @@ func (w *WAL) Size() int64 {
 // Only meaningful with syncing off; n <= 0 restores flush-per-append.
 func (w *WAL) SetFlushThreshold(n int64) {
 	w.mu.Lock()
+	if n > 0 && n*2 > int64(w.maxBuf) {
+		w.maxBuf = int(n * 2)
+	}
 	w.flushAt = n
 	w.mu.Unlock()
 }
@@ -373,7 +392,12 @@ func Replay(path string) (recs []Record, goodSize int64, err error) {
 		}
 		rec, err := decodeRecord(payload)
 		if err != nil {
-			return recs, goodSize, fmt.Errorf("wal: decode: %w", err)
+			// Corruption policy: stop replay at the first record that
+			// fails to decode and treat everything from here on as the
+			// corrupt tail (Open truncates to goodSize). The CRC passed,
+			// so this is an encoder/decoder mismatch rather than torn
+			// bytes; losing the tail beats refusing to open.
+			return recs, goodSize, nil
 		}
 		recs = append(recs, rec)
 		goodSize += int64(headerSize) + int64(length)

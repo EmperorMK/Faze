@@ -273,7 +273,7 @@ func lastKeyInBlock(b []byte) ([]byte, error) {
 	for pos < len(b) {
 		kl, n := binary.Uvarint(b[pos:])
 		if n <= 0 {
-			return nil, errors.New("sst: bad block")
+			return nil, fmt.Errorf("sst: bad block: %w", core.ErrCorrupt)
 		}
 		pos += n + int(kl)
 		pos++ // kind
@@ -337,7 +337,7 @@ func Open(path string) (*Reader, error) {
 	size := st.Size()
 	if size < footerSize {
 		f.Close()
-		return nil, fmt.Errorf("sst: %s too small", path)
+		return nil, fmt.Errorf("sst: %s too small: %w", path, core.ErrCorrupt)
 	}
 	// Map the whole file: blocks are served as subslices with zero
 	// copying, and the OS page cache is the block cache.
@@ -350,7 +350,7 @@ func Open(path string) (*Reader, error) {
 	for i := 0; i < 8; i++ {
 		if foot[i] != magic[i] {
 			f.Close()
-			return nil, fmt.Errorf("sst: %s bad magic", path)
+			return nil, fmt.Errorf("sst: %s bad magic: %w", path, core.ErrCorrupt)
 		}
 	}
 	ver := binary.LittleEndian.Uint64(foot[8:16])
@@ -417,7 +417,7 @@ func checksummedFrom(mm []byte, off int64) ([]byte, error) {
 	}
 	payload := mm[off+8 : off+8+int64(length)]
 	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(mm[off:off+4]) {
-		return nil, errors.New("sst: checksum mismatch")
+		return nil, fmt.Errorf("sst: checksum mismatch: %w", core.ErrCorrupt)
 	}
 	return payload, nil
 }
@@ -489,7 +489,7 @@ func readChecksummed(f *os.File, off int64) ([]byte, error) {
 		return nil, err
 	}
 	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(hdr[0:4]) {
-		return nil, errors.New("sst: checksum mismatch")
+		return nil, fmt.Errorf("sst: checksum mismatch: %w", core.ErrCorrupt)
 	}
 	return payload, nil
 }
@@ -691,7 +691,7 @@ func (r *Reader) SeekGE(start []byte, at uint64) (*BlockIter, error) {
 		for it.pos < len(it.buf) {
 			e, n := decodeEntryInto(it.buf[it.pos:], it.keyBuf, it.valBuf)
 			if n <= 0 {
-				return nil, errors.New("sst: bad block")
+				return nil, fmt.Errorf("sst: bad block: %w", core.ErrCorrupt)
 			}
 			if e.CompareKey(start) >= 0 {
 				if e.Seq <= at {

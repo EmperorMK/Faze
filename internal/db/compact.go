@@ -36,6 +36,7 @@ func (d *DB) runCompaction() {
 // files from `from+1` into fresh files at from+1, dropping shadowed
 // versions and tombstones at the bottom level.
 func (d *DB) compact(from, take int) {
+	d.logf("compaction: merging %d file(s) from level %d", take, from)
 	d.compactMu()
 	defer d.compactUn()
 

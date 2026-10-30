@@ -78,8 +78,9 @@ func (m *Memtable) Put(e core.Entry) {
 	}
 }
 
-// Get returns the newest entry for key with seq <= at, and whether a live
-// (non-tombstone) value was found.
+// Get returns the newest entry for key with seq <= at, and whether any
+// version exists. A tombstone counts as found: callers use it to stop
+// the level search (a delete shadows older versions on lower levels).
 func (m *Memtable) Get(key []byte, at uint64) (core.Entry, bool) {
 	m.rw.RLock()
 	defer m.rw.RUnlock()
@@ -95,7 +96,7 @@ func (m *Memtable) Get(key []byte, at uint64) (core.Entry, bool) {
 			return core.Entry{}, false
 		}
 		if n.e.Seq <= at {
-			return n.e, !n.e.IsTomb()
+			return n.e, true
 		}
 	}
 	return core.Entry{}, false
