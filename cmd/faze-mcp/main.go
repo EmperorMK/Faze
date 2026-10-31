@@ -47,10 +47,11 @@ func main() {
 	dir := flag.String("dir", "faze-data", "database directory")
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory")
-	keyfile := flag.String("keyfile", "", "file holding the encryption key; FAZE_MASTER_KEY env is used when this is unset")
+	keyfile := flag.String("keyfile", "", "file holding the encryption key")
+	keyenv := flag.String("keyenv", "", "name of the env var holding the encryption key (default FAZE_MASTER_KEY)")
 	flag.Parse()
 	var err error
-	encCfg, err = loadEncryptionKey(*keyfile)
+	encCfg, err = loadEncryptionKey(*keyfile, *keyenv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "faze-mcp:", err)
 		os.Exit(2)
@@ -553,9 +554,10 @@ func coerce(s query.Schema, field string, v any) (any, error) {
 	return nil, fmt.Errorf("value does not match field type")
 }
 
-// loadEncryptionKey resolves the master key from -keyfile or the
-// FAZE_MASTER_KEY environment variable. nil (plaintext mode) is valid.
-func loadEncryptionKey(path string) (*encrypt.Config, error) {
+// loadEncryptionKey resolves the master key from -keyfile or an
+// environment variable: -keyenv names the variable (default
+// FAZE_MASTER_KEY). nil (plaintext mode) is valid.
+func loadEncryptionKey(path, envName string) (*encrypt.Config, error) {
 	var material []byte
 	switch {
 	case path != "":
@@ -569,7 +571,10 @@ func loadEncryptionKey(path string) (*encrypt.Config, error) {
 			material = []byte(strings.TrimSpace(string(b)))
 		}
 	default:
-		if env := os.Getenv("FAZE_MASTER_KEY"); env != "" {
+		if envName == "" {
+			envName = "FAZE_MASTER_KEY"
+		}
+		if env := os.Getenv(envName); env != "" {
 			material = []byte(env)
 		}
 	}

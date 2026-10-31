@@ -30,9 +30,10 @@ func main() {
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory (README, Tuning profiles)")
 	jsonOut := flag.Bool("json", false, "emit machine-readable JSON on stdout (get, scan, stats, verify, put, delete)")
-	keyfile := flag.String("keyfile", "", "file holding the encryption key (see README, Encryption at rest); FAZE_MASTER_KEY env is used when this is unset")
+	keyfile := flag.String("keyfile", "", "file holding the encryption key (see README, Encryption at rest)")
+	keyenv := flag.String("keyenv", "", "name of the env var holding the encryption key (default FAZE_MASTER_KEY)")
 	flag.Parse()
-	encCfg, err := loadEncryptionKey(*keyfile)
+	encCfg, err := loadEncryptionKey(*keyfile, *keyenv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "faze:", err)
 		os.Exit(2)
@@ -267,11 +268,14 @@ func fatal(err error) {
 
 var _ = sort.Strings
 
-// loadEncryptionKey resolves the master key from -keyfile or the
-// FAZE_MASTER_KEY environment variable. nil (plaintext mode) is valid.
-// The file may hold raw 32-byte key material or any passphrase; both
-// are normalized through the engine's key derivation.
-func loadEncryptionKey(path string) (*encrypt.Config, error) {
+// loadEncryptionKey resolves the master key from -keyfile or an
+// environment variable. The env source is customizable: -keyenv names
+// the variable (default FAZE_MASTER_KEY); pass -keyenv "" to disable
+// the env fallback so keys only ever come from the keyfile. nil
+// (plaintext mode) is valid. The file may hold raw 32-byte key
+// material or any passphrase; both are normalized through the engine's
+// key derivation.
+func loadEncryptionKey(path, envName string) (*encrypt.Config, error) {
 	var material []byte
 	switch {
 	case path != "":
@@ -285,7 +289,10 @@ func loadEncryptionKey(path string) (*encrypt.Config, error) {
 			material = []byte(strings.TrimSpace(string(b)))
 		}
 	default:
-		if env := os.Getenv("FAZE_MASTER_KEY"); env != "" {
+		if envName == "" {
+			envName = "FAZE_MASTER_KEY"
+		}
+		if env := os.Getenv(envName); env != "" {
 			material = []byte(env)
 		}
 	}

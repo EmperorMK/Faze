@@ -227,11 +227,11 @@ d, err := db.Open(db.Options{Dir: "/data/faze", Encryption: cfg})
 ```
 
 On the CLI and MCP server: `faze -dir /data/faze -keyfile /etc/faze/key
-...` or set `FAZE_MASTER_KEY` (same for `faze-mcp --keyfile`). The
-keyfile may hold raw 32-byte key material or any passphrase; both are
-normalized through the engine's key derivation. An empty key file or a
-missing `-keyfile` on an encrypted database is an error, never a silent
-plaintext open.
+...`, or read the key from any environment variable with `-keyenv NAME`
+(default `FAZE_MASTER_KEY`; same for `faze-mcp --keyfile/--keyenv`).
+The keyfile may hold raw 32-byte key material or any passphrase; both
+are normalized through the engine's key derivation. A missing key on an
+encrypted database is an error, never a silent plaintext open.
 
 **What it protects against:** anyone who obtains the data directory —
 a stolen disk, a leaked backup, a filesystem snapshot, a mounted copy.

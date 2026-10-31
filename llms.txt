@@ -43,8 +43,9 @@ plus ARCHITECTURE.md.
 - Durable writes are the default; NoSync trades durability for speed.
   The corruption policy (clean-prefix WAL replay, ErrCorrupt on bad SSTs)
   is documented and tested — read ARCHITECTURE.md before relying on either.
-- At-rest encryption: pass `-keyfile FILE` (or `FAZE_MASTER_KEY` env) to
-  any `faze`/`faze-mcp` command on an encrypted database, or set
+- At-rest encryption: pass `-keyfile FILE` or `-keyenv NAME` (env var
+  holding the key; default `FAZE_MASTER_KEY`) to any `faze`/`faze-mcp`
+  command on an encrypted database, or set
   `Options.Encryption` (encrypt.NewConfig(keyMaterial), any passphrase or
   32 raw bytes) in Go. Every file the engine writes is sealed
   AES-256-GCM under a per-file data key wrapped by your master key; the

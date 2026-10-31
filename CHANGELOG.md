@@ -2,7 +2,8 @@
 
 ## Unreleased
 - Added at-rest encryption as an engine feature: `Options.Encryption`
-  (or `-keyfile` / `FAZE_MASTER_KEY` on the CLI and MCP server) seals
+  (or `-keyfile` / `-keyenv NAME` with a `FAZE_MASTER_KEY` default on
+  the CLI and MCP server) seals
   every WAL record, SST block and the manifest with AES-256-GCM under a
   per-file data key wrapped by the user's master key. The key never
   touches disk; opening without it returns ErrEncrypted, with the wrong
