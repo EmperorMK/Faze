@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"sort"
 	"sync"
 
@@ -120,7 +121,7 @@ func (t *Txn) Delete(key []byte) { t.buffer(key, nil) }
 
 // Scan returns live entries in [start, end] merged with local writes.
 func (t *Txn) Scan(start, end []byte) ([]core.Entry, error) {
-	base, err := t.db.scanRange(start, end, t.readSeq)
+	base, err := t.db.scanRange(context.Background(), start, end, t.readSeq)
 	if err != nil {
 		return nil, err
 	}

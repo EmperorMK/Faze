@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -37,7 +38,7 @@ func (s *Snapshot) Get(key []byte) ([]byte, error) {
 
 // Scan lists live entries in [start, end] as of the snapshot.
 func (s *Snapshot) Scan(start, end []byte) ([]core.Entry, error) {
-	return s.db.scanRange(start, end, s.seq)
+	return s.db.scanRange(context.Background(), start, end, s.seq)
 }
 
 // Release unpins the snapshot, allowing compaction to reclaim versions

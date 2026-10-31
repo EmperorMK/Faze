@@ -22,6 +22,31 @@ func main() {
 	if len(args) == 0 {
 		usage()
 	}
+	if args[0] == "verify" {
+		sts, err := db.Verify(*dir)
+		fatal(err)
+		bad := 0
+		for _, st := range sts {
+			switch {
+			case st.Err != nil:
+				fmt.Printf("FAIL %-16s %-9s %v\n", st.Name, st.Kind, st.Err)
+				bad++
+			default:
+				note := ""
+				if st.Note != "" {
+					note = " (" + st.Note + ")"
+				}
+				fmt.Printf("ok   %-16s %-9s%s\n", st.Name, st.Kind, note)
+			}
+		}
+		if bad > 0 {
+			fmt.Printf("verify: %d file(s) failed\n", bad)
+			os.Exit(1)
+		}
+		fmt.Println("verify: all files pass")
+		return
+	}
+
 	d, err := db.Open(db.Options{Dir: *dir, NoSync: *nosync})
 	fatal(err)
 	defer d.Close()

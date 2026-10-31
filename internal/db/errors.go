@@ -26,3 +26,7 @@ var ErrLocked = errors.New("flint: data directory locked by another process")
 // out of Open means the manifest or an SST is bad; Get and Scan surface
 // it when a table block fails its CRC at read time.
 var ErrCorrupt = core.ErrCorrupt
+
+// ErrFormat is returned by Open when the data on disk was written by a
+// newer flint format version than this build understands.
+var ErrFormat = core.ErrFormat

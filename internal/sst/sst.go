@@ -354,6 +354,14 @@ func Open(path string) (*Reader, error) {
 		}
 	}
 	ver := binary.LittleEndian.Uint64(foot[8:16])
+	if ver > version {
+		f.Close()
+		return nil, fmt.Errorf("sst: %s format version %d is newer than this build (%d): %w", path, ver, version, core.ErrFormat)
+	}
+	if ver == 0 {
+		f.Close()
+		return nil, fmt.Errorf("sst: %s bad format version: %w", path, core.ErrCorrupt)
+	}
 	indexOffset := binary.LittleEndian.Uint64(foot[16:24])
 	count := binary.LittleEndian.Uint64(foot[24:32])
 	minSeq := binary.LittleEndian.Uint64(foot[32:40])

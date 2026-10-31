@@ -2,9 +2,15 @@ package db
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 )
+
+// manifestVersion is the on-disk manifest format this build writes and
+// reads. A manifest from a newer format version is refused with
+// ErrFormat rather than misread.
+const manifestVersion = 1
 
 // manifest is the durable catalog of the LSM tree: which files belong to
 // which level and the highest sequence number ever assigned.
@@ -20,7 +26,7 @@ const manifestName = "MANIFEST"
 func readManifest(dir string) (*manifest, error) {
 	b, err := os.ReadFile(filepath.Join(dir, manifestName))
 	if os.IsNotExist(err) {
-		return &manifest{Version: 1, Levels: make([][]string, 1)}, nil
+		return &manifest{Version: manifestVersion, Levels: make([][]string, 1)}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -29,8 +35,11 @@ func readManifest(dir string) (*manifest, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, err
 	}
-	if m.Version != 1 {
-		return nil, os.ErrInvalid
+	if m.Version > manifestVersion {
+		return nil, fmt.Errorf("flint: manifest format version %d is newer than this build (%d): %w", m.Version, manifestVersion, ErrFormat)
+	}
+	if m.Version != manifestVersion {
+		return nil, fmt.Errorf("flint: manifest version %d invalid", m.Version)
 	}
 	for len(m.Levels) == 0 {
 		m.Levels = [][]string{{}}

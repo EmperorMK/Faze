@@ -3,6 +3,7 @@
 package db
 
 import (
+	"context"
 	"syscall"
 	"fmt"
 	"os"
@@ -373,14 +374,25 @@ func (d *DB) reader(name string) (*sst.Reader, error) {
 // Scan returns all live key/value pairs with key in [start, end] at the
 // current visible sequence. end == nil means unbounded.
 func (d *DB) Scan(start, end []byte) ([]core.Entry, error) {
+	return d.ScanContext(context.Background(), start, end)
+}
+
+// ScanContext is Scan with cancellation: the merge loop checks ctx as
+// it walks and returns its error when done. Scans are the only
+// long-lived read; Put/Get are bounded microsecond operations and take
+// no context.
+func (d *DB) ScanContext(ctx context.Context, start, end []byte) ([]core.Entry, error) {
 	if d.closed.Load() {
 		return nil, ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	at := d.visibleSeq.Load()
-	return d.scanRange(start, end, at)
+	return d.scanRange(ctx, start, end, at)
 }
 
-func (d *DB) scanRange(start, end []byte, at uint64) ([]core.Entry, error) {
+func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]core.Entry, error) {
 	d.mu.RLock()
 	var rank int
 	var srcs []*src
@@ -435,7 +447,12 @@ func (d *DB) scanRange(start, end []byte, at uint64) ([]core.Entry, error) {
 	var out []core.Entry
 	var lastKey []byte
 	haveLast := false
-	for {
+	for i := 0; ; i++ {
+		if i%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		e, ok := m.Next()
 		if !ok {
 			break
