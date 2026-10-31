@@ -26,6 +26,9 @@ plus ARCHITECTURE.md.
   db.ErrNotFound, db.ErrConflict, db.ErrClosed, db.ErrLocked, db.ErrCorrupt.
 - `flint verify --dir DIR` checks every file offline and exits 1 on any
   failure with a per-file FAIL report (JSON: {"ok":false,"bad":N,"files":[...]}).
+- Tuning profiles: `Options.ApplyProfile(p)` presets the knobs for a
+  workload (balanced, hot-reads, bulk-ingest, low-memory; README section
+  "Tuning profiles" has the full table). Profiles never touch durability.
 - `flint-mcp --dir DIR` is an MCP (Model Context Protocol) server over
   stdio: newline-delimited JSON-RPC 2.0, no external dependencies. Tools:
   put, get, delete, scan, stats, verify, insert, query. Byte arguments

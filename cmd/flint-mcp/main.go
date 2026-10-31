@@ -44,6 +44,7 @@ var version = "0.1.0"
 func main() {
 	dir := flag.String("dir", "flint-data", "database directory")
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
+	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory")
 	flag.Parse()
 	dataDir = *dir
 
@@ -53,7 +54,13 @@ func main() {
 	)
 	open := func() (*db.DB, error) {
 		if store == nil && openErr == nil {
-			store, openErr = db.Open(db.Options{Dir: *dir, NoSync: *nosync})
+			opts := db.Options{Dir: *dir, NoSync: *nosync}
+			if *profile != "" {
+				if err := opts.ApplyProfile(db.Profile(*profile)); err != nil {
+					return nil, err
+				}
+			}
+			store, openErr = db.Open(opts)
 		}
 		return store, openErr
 	}

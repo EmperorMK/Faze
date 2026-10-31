@@ -26,6 +26,7 @@ import (
 func main() {
 	dir := flag.String("dir", "flint-data", "database directory")
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
+	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory (README, Tuning profiles)")
 	jsonOut := flag.Bool("json", false, "emit machine-readable JSON on stdout (get, scan, stats, verify, put, delete)")
 	flag.Parse()
 	args := flag.Args()
@@ -72,7 +73,14 @@ func main() {
 		return
 	}
 
-	d, err := db.Open(db.Options{Dir: *dir, NoSync: *nosync})
+	opts := db.Options{Dir: *dir, NoSync: *nosync}
+	if *profile != "" {
+		if err := opts.ApplyProfile(db.Profile(*profile)); err != nil {
+			fmt.Fprintln(os.Stderr, "flint:", err)
+			os.Exit(2)
+		}
+	}
+	d, err := db.Open(opts)
 	fatal(err)
 	defer d.Close()
 

@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- Added tuning profiles: `Options.ApplyProfile` with four presets
+  (balanced, hot-reads, bulk-ingest, low-memory), pickable at db setup.
+  Profiles never change durability flags. Documented in README with the
+  knob table and when each profile applies. `-profile` on the CLI and
+  `--profile` on the MCP server select one at startup.
 - Added `cmd/flint-mcp`: an MCP (Model Context Protocol) server over
   stdio, zero dependencies, exposing put/get/delete/scan/stats/verify
   plus schema-typed insert and query to agents. Byte arguments accept

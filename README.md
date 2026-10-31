@@ -141,6 +141,74 @@ flint is built to be operated by tools, not only by humans:
 - `llms.txt` and `ARCHITECTURE.md` describe the whole behavior surface
   for an agent that has never seen the code.
 
+## Tuning profiles
+
+Picking knobs one at a time is work, so flint ships four named presets.
+Pass one at setup and the engine shapes itself for that workload:
+
+```go
+opts := db.Options{Dir: "/data/flint"}
+if err := opts.ApplyProfile(db.ProfileHotReads); err != nil { ... }
+// any single knob can still be overridden after the profile
+opts.MemTableSize = 8 << 20
+d := db.Open(opts)
+```
+
+On the CLI: `flint -dir /data/flint -profile hot-reads ...` (same for
+`flint-mcp --profile`). Profiles never touch durability (`NoSync`,
+`WALBufferKB`): that choice stays yours. Files already on disk keep the
+parameters they were written with; a profile shapes behavior at open.
+
+**hot-reads** (durable point-read latency)
+
+| knob | value | why |
+|---|---|---|
+| MemTableSize | 16 MiB | fewer flushes, so fewer L0 files the read path must consult |
+| BlockSize | 2 KiB | less data decompressed per point lookup |
+| L0Trigger | 3 | keeps L0 shallow; the read path consults every L0 file |
+| SSTMaxSize | 32 MiB | fewer files per level |
+| LevelRatio / MaxLevel | 4 / 5 | unchanged |
+
+Apply when reads dominate: serving paths, caches in front of heavier
+storage, session lookups. Writes are durable and still fast; they just
+compact a little more often.
+
+**bulk-ingest** (write throughput and scans)
+
+| knob | value | why |
+|---|---|---|
+| MemTableSize | 32 MiB | fewer flushes while ingesting |
+| BlockSize | 8 KiB | better sequential I/O; point reads are bloom-gated anyway |
+| L0Trigger | 8 | compaction runs less often during ingest |
+| LevelRatio | 6 | more data amortized per compaction |
+| SSTMaxSize | 64 MiB | fewer files, less manifest churn |
+| GroupCommitDelay | 2 ms | one fdatasync amortized across concurrent durable writers |
+
+Apply when writes dominate: log ingestion, queues, counters, bulk
+loading. The 2 ms commit delay costs a little durable-write latency and
+buys concurrent throughput; set `GroupCommitDelay = 0` after the profile
+if you want per-commit latency back.
+
+**low-memory** (small footprint)
+
+| knob | value | why |
+|---|---|---|
+| MemTableSize | 1 MiB | the biggest single consumer, cut hard |
+| BlockSize | 2 KiB | smaller buffers per read |
+| SSTMaxSize | 4 MiB | small files, small peak file sets |
+| L0Trigger | 3 | compaction early, so file sets stay small |
+
+Apply on constrained hosts, sidecars, CI, embedded use. Expect more
+flush and compaction churn than the other profiles; that is the trade.
+
+**balanced** is the default set (4 MiB memtable, 4 KiB blocks, L0
+trigger 4, level ratio 4, 16 MiB SSTs): a reasonable starting point for
+mixed workloads with no dominant axis.
+
+Read-heavy / write-heavy / low-memory: pick the one that names your
+workload and benchmark from there. The knobs behind them are all settable
+directly when a workload sits between presets.
+
 ## Design
 
 ```
