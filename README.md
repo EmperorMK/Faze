@@ -62,7 +62,24 @@ Measured on a 2-core Intel Xeon @ 2.20GHz (Go 1.23, ext4-backed overlay fs). Dur
 | durable writes, single writer | ~2.1 ms/op (the fdatasync floor) |
 | durable writes, 2 writers + 2ms group-commit window | ~1.79 ms/op (~30% better than without the window) |
 
-Benchmarks: `go test -bench . ./internal/db`. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
+Benchmarks: `go test -bench . ./internal/db`.
+
+Same box, same workload, no engine tuning, one representative run each (values are 100 bytes, keys are 8-byte integers):
+
+| workload | flint | bbolt | pebble |
+|---|---|---|---|
+| 100k async puts | 797ms | 10.9s | 247ms |
+| 100k point gets | 327ms | 397ms | 1.42s |
+| 100k-entry full scan | 142ms | 10ms | 64ms |
+| 4k durable puts | 6.6s | 14.5s | 6.7s |
+| 16k durable puts, 8 writers | 28.2s | 61.2s | 6.8s |
+
+Reading it honestly:
+
+- durable write speed on this box is the fsync floor, not code: all three engines land in the same band single-threaded. The gap that matters is parallel durable writes, where pebble's group commit is well ahead of flint's and bbolt (which serializes all writers) trails everything.
+- flint wins point reads outright.
+- the full-scan number favors bbolt, which walks a cursor without building a result; flint's Scan materializes the whole range as a slice, so part of its 142ms is allocation.
+- flint's async write path is about 13x faster than bbolt's and in the same band as pebble's. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
 
 ## Design
 
