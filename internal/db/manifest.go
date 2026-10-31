@@ -17,8 +17,8 @@ const manifestVersion = 1
 type manifest struct {
 	Version    int        `json:"version"`
 	NextFileID uint64     `json:"next_file_id"`
-	Levels     [][]string `json:"levels"`      // levels[0] = L0 (overlapping), levels[n] = Ln
-	MaxSeq     uint64     `json:"max_seq"`     // highest seq flushed or replayed
+	Levels     [][]string `json:"levels"`  // levels[0] = L0 (overlapping), levels[n] = Ln
+	MaxSeq     uint64     `json:"max_seq"` // highest seq flushed or replayed
 }
 
 const manifestName = "MANIFEST"

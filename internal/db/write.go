@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -105,8 +106,18 @@ func (d *DB) writeSST(name string, m *memtable.Memtable) error {
 	}
 	it := m.Iter()
 	defer func() { it.Close() }()
+	// The memtable keeps every version of an overwritten key, ordered
+	// newest-first within a key (core.Compare). The SST writer wants
+	// strictly increasing keys, so write only the first (newest)
+	// version of each key; older versions die with the memtable.
+	var prev []byte
 	for it.Next() { // Next()-first contract: the first call yields entry 1
-		w.Add(it.Entry())
+		e := it.Entry()
+		if prev != nil && bytes.Equal(e.Key, prev) {
+			continue
+		}
+		prev = append(prev[:0], e.Key...)
+		w.Add(e)
 	}
 	if err := it.Err(); err != nil {
 		return err
@@ -153,4 +164,3 @@ func (d *DB) compactionLoop() {
 func sortL0(files []string) {
 	sort.Slice(files, func(i, j int) bool { return files[i] > files[j] })
 }
-

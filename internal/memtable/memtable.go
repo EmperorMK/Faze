@@ -17,17 +17,17 @@ const (
 
 // Memtable is a skiplist of Entries.
 type Memtable struct {
-	rw       sync.RWMutex // guards head and all node lists
-	head     *node
-	size     atomic.Int64 // approx bytes of keys+values
-	count    atomic.Int64
-	rng      *rand.Rand
-	maxSeq   atomic.Uint64
+	rw     sync.RWMutex // guards head and all node lists
+	head   *node
+	size   atomic.Int64 // approx bytes of keys+values
+	count  atomic.Int64
+	rng    *rand.Rand
+	maxSeq atomic.Uint64
 }
 
 type node struct {
-	e     core.Entry
-	next  []*node // next[i] at level i
+	e    core.Entry
+	next []*node // next[i] at level i
 }
 
 // New returns an empty memtable.

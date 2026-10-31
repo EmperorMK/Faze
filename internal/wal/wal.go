@@ -49,22 +49,22 @@ type Record struct {
 // requests, fsyncs once for the whole group, and wakes them all together
 // (the pebble/rocksdb pattern).
 type WAL struct {
-	mu     sync.Mutex
-	leadMu sync.Mutex // serializes batch cycles (swap+write+sync) and truncates
-	f      *os.File
-	path   string
-	size   int64
-	sync   bool   // durability: every append waits for write+fdatasync
-	buf     []byte // pending, not-yet-written bytes
-	spare   []byte // the buffer a finished cycle handed back, reused next cycle
-	flushAt int64  // buffered mode: signal the worker once buf grows this large (0 = signal every append)
-	maxBuf  int    // backpressure cap on pending unwritten bytes; a writer that hits it drains the queue itself
-	gcDelay time.Duration // group-commit window: when writers are already waiting, hold the fdatasync this long to let more pile in
-	q      chan chan error // durability requests, drained one batch at a time
-	wake   chan struct{}   // droppable "there is work" signal for the syncer
-	stop   chan struct{}
-	wg     sync.WaitGroup
-	werr   error // sticky write/sync error, surfaced by Sync/Close
+	mu      sync.Mutex
+	leadMu  sync.Mutex // serializes batch cycles (swap+write+sync) and truncates
+	f       *os.File
+	path    string
+	size    int64
+	sync    bool            // durability: every append waits for write+fdatasync
+	buf     []byte          // pending, not-yet-written bytes
+	spare   []byte          // the buffer a finished cycle handed back, reused next cycle
+	flushAt int64           // buffered mode: signal the worker once buf grows this large (0 = signal every append)
+	maxBuf  int             // backpressure cap on pending unwritten bytes; a writer that hits it drains the queue itself
+	gcDelay time.Duration   // group-commit window: when writers are already waiting, hold the fdatasync this long to let more pile in
+	q       chan chan error // durability requests, drained one batch at a time
+	wake    chan struct{}   // droppable "there is work" signal for the syncer
+	stop    chan struct{}
+	wg      sync.WaitGroup
+	werr    error // sticky write/sync error, surfaced by Sync/Close
 }
 
 // Open opens (creating if needed) the WAL at path.

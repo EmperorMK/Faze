@@ -4,7 +4,6 @@ package db
 
 import (
 	"context"
-	"syscall"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gitlab.com/emperormk01/flint/internal/core"
@@ -22,8 +22,8 @@ import (
 
 // Options configures a database.
 type Options struct {
-	Dir                 string // data directory (created if missing)
-	MemTableSize        int64  // flush threshold in bytes (default 4 MiB)
+	Dir          string // data directory (created if missing)
+	MemTableSize int64  // flush threshold in bytes (default 4 MiB)
 	// NoSync keeps commits in the async write queue instead of waiting
 	// write+fdatasync, shared across concurrent writers (group commit).
 	// for a write+fdatasync per commit: bytes are written every 50ms or
@@ -33,20 +33,20 @@ type Options struct {
 	// when the buffer fills, and a crash can lose the last few commits.
 	// The default (false) is durable: every commit returns only after
 	// its write+fdatasync.
-	NoSync              bool   // skip the per-commit fdatasync (default false = durable)
+	NoSync bool // skip the per-commit fdatasync (default false = durable)
 	// GroupCommitDelay holds a durable commit's fdatasync this long when
 	// other writers are already waiting, so they share one fsync instead
 	// of each paying its own. Costs latency, buys concurrent throughput.
-	GroupCommitDelay    time.Duration
+	GroupCommitDelay time.Duration
 	// Logger receives operational notices (recovery events, compaction
 	// runs); nil means quiet.
-	Logger              Logger
-	WALBufferKB         int    // buffered WAL (sync off): flush at N KB or 50ms; 0 = write every commit
-	BlockSize           int    // SST data block size (default 4 KiB)
-	L0Trigger           int    // L0 files before L0->L1 compaction (default 4)
-	LevelRatio          int    // files per level before it compacts down (default 4)
-	MaxLevel            int    // number of levels; bottom = L(MaxLevel-1) (default 5)
-	SSTMaxSize          int64  // target size for non-L0 SSTs (default 16 MiB)
+	Logger      Logger
+	WALBufferKB int   // buffered WAL (sync off): flush at N KB or 50ms; 0 = write every commit
+	BlockSize   int   // SST data block size (default 4 KiB)
+	L0Trigger   int   // L0 files before L0->L1 compaction (default 4)
+	LevelRatio  int   // files per level before it compacts down (default 4)
+	MaxLevel    int   // number of levels; bottom = L(MaxLevel-1) (default 5)
+	SSTMaxSize  int64 // target size for non-L0 SSTs (default 16 MiB)
 }
 
 func (o *Options) fill() {
@@ -85,25 +85,25 @@ func (d *DB) logf(format string, args ...any) {
 
 // DB is the engine handle.
 type DB struct {
-	opts   Options
-	mu     sync.RWMutex      // guards mem, imms, levels, readers
-	mem    *memtable.Memtable
-	imms   []*memtable.Memtable // rotated, waiting to flush (newest first)
-	levels [][]string           // file names per level (levels[0] = L0)
+	opts     Options
+	mu       sync.RWMutex // guards mem, imms, levels, readers
+	mem      *memtable.Memtable
+	imms     []*memtable.Memtable // rotated, waiting to flush (newest first)
+	levels   [][]string           // file names per level (levels[0] = L0)
 	readers  map[string]*sst.Reader
 	readerMu sync.RWMutex
 	lockFile *os.File // flock on the data dir: one writer process at a time
 	manifest *manifest
-	wal    *wal.WAL
+	wal      *wal.WAL
 
-	seq         atomic.Uint64 // next seq to assign
-	visibleSeq  atomic.Uint64 // highest applied seq; reads see this
-	commitMu    sync.Mutex    // serializes commits and conflict checks
-	compactLock sync.Mutex    // serializes compaction runs
-	fileID      atomic.Uint64 // last SST file id issued
+	seq         atomic.Uint64     // next seq to assign
+	visibleSeq  atomic.Uint64     // highest applied seq; reads see this
+	commitMu    sync.Mutex        // serializes commits and conflict checks
+	compactLock sync.Mutex        // serializes compaction runs
+	fileID      atomic.Uint64     // last SST file id issued
 	conflicts   map[string]uint64 // key -> last commit seq
 	snapMu      sync.Mutex
-	snaps       []uint64       // active snapshot read seqs
+	snaps       []uint64 // active snapshot read seqs
 	flushMu     sync.Mutex
 	compactCh   chan struct{}
 	compactStop chan struct{}
@@ -127,12 +127,12 @@ func Open(opts Options) (*DB, error) {
 		m.Levels = levels
 	}
 	d := &DB{
-		opts:     opts,
-		manifest: m,
-		levels:   m.Levels,
-		readers:  make(map[string]*sst.Reader),
-		conflicts: make(map[string]uint64),
-		compactCh: make(chan struct{}, 1),
+		opts:        opts,
+		manifest:    m,
+		levels:      m.Levels,
+		readers:     make(map[string]*sst.Reader),
+		conflicts:   make(map[string]uint64),
+		compactCh:   make(chan struct{}, 1),
 		compactStop: make(chan struct{}),
 	}
 	// Exclusive lock on the data directory: a second process opening the
@@ -180,7 +180,7 @@ func Open(opts Options) (*DB, error) {
 			return nil, fmt.Errorf("flint: wal truncate: %w", err)
 		}
 	}
-		d.logf("recovery: wal corrupt tail truncated to %d bytes", good)
+	d.logf("recovery: wal corrupt tail truncated to %d bytes", good)
 	w, err := wal.Open(walPath, !opts.NoSync)
 	if opts.GroupCommitDelay > 0 {
 		w.SetGroupCommitDelay(opts.GroupCommitDelay)
@@ -486,10 +486,10 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 
 // Stats returns human-readable engine statistics.
 type Stats struct {
-	Levels      []LevelStat
-	WALBytes    int64
+	Levels        []LevelStat
+	WALBytes      int64
 	MemtableBytes int64
-	VisibleSeq  uint64
+	VisibleSeq    uint64
 }
 
 // LevelStat describes one level.

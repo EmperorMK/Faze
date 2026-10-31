@@ -16,8 +16,8 @@ import (
 // iterating to keep compaction from garbage-collecting versions you can
 // still see. Release it as soon as you are done.
 type Snapshot struct {
-	db  *DB
-	seq uint64
+	db   *DB
+	seq  uint64
 	once sync.Once
 }
 
@@ -81,8 +81,8 @@ func (d *DB) minActiveSeq() uint64 {
 }
 
 // compactMu serializes compaction runs.
-func (d *DB) compactMu()   { d.compactLock.Lock() }
-func (d *DB) compactUn()   { d.compactLock.Unlock() }
+func (d *DB) compactMu() { d.compactLock.Lock() }
+func (d *DB) compactUn() { d.compactLock.Unlock() }
 
 // Backup copies a consistent point-in-time image of the database into
 // dstDir. It drains the memtables first so the backup is pure SSTables

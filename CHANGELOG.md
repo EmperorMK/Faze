@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added: query layer (`internal/query`): typed schemas, prefix-encoded keys, compiled plans. Full-key plans run as a single `Get`; bounded plans run as range seeks over the LSM's order; residual predicates filter in Go. Plan equivalence is tested against brute-force filtering, plus ordering and round-trip tests.
+- Added: `ScanContext` on the engine so plan-driven scans honor cancellation.
+- Fixed: a memtable holding many versions of one key flushed them out of key order and broke the SST writer. Flushes now keep only the newest version per key (regression test included).
 - Fixed: a tombstone in the memtable no longer shadows incorrectly. `getEntry` treated a memtable delete as "not found" and kept searching older levels, so a key deleted in the newest data could read back its old value. Memtable lookups now return the tombstone itself and the level search stops there.
 - Fixed: `Scan` silently skipped sources that failed to open or seek; read errors now surface (`ErrCorrupt` included).
 - Added: error taxonomy (`ErrNotFound`, `ErrConflict`, `ErrClosed`, `ErrLocked`, `ErrCorrupt`), all wrappable with `errors.Is` end to end.

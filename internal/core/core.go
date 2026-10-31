@@ -5,7 +5,7 @@ import "fmt"
 
 // Kind of an entry: a normal put or a deletion marker (tombstone).
 const (
-	KindPut byte = 1
+	KindPut  byte = 1
 	KindTomb byte = 2
 )
 

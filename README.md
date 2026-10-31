@@ -15,6 +15,7 @@ A lightweight LSM key/value storage engine written from scratch in Go. Built to 
 - **Transactions.** Multi-key read/write transactions with write-write conflict detection; conflicting commits are rejected instead of applied.
 - **Snapshots and backup/restore.** Consistent point-in-time reads; single-file backup and restore.
 - **File locking.** One process at a time holds the data directory.
+- **Query layer.** Declare a typed schema; compile predicates into a plan that runs as engine primitives. Full-key lookups run at raw `Get` speed, range predicates become bounded scans over the LSM's sorted order (which is itself the index), and residual filters apply in Go with no reflection.
 
 ## Quick start
 
@@ -81,6 +82,42 @@ Reading it honestly:
 - the full-scan number favors bbolt, which walks a cursor without building a result; flint's Scan materializes the whole range as a slice, so part of its 142ms is allocation.
 - flint's async write path is about 13x faster than bbolt's and in the same band as pebble's. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
 
+## Query layer
+
+`internal/query` compiles a schema and a predicate list into a plan, and the
+plan runs on the engine's own primitives instead of sitting between them:
+
+```go
+users := query.Schema{Table: "users", Fields: []query.Field{
+    {Name: "tenant", Type: query.Uint64, InKey: true},
+    {Name: "id",     Type: query.Uint64, InKey: true},
+    {Name: "name",   Type: query.String},
+    {Name: "score",  Type: query.Int64},
+}}
+
+plan, _ := query.Compile(users, []query.Predicate{
+    {Field: "tenant", Op: query.Eq, Value: uint64(7)},
+    {Field: "id",     Op: query.Eq, Value: uint64(12345)},
+})
+rows, err := plan.Run(ctx, db)
+```
+
+- key fields marked `InKey` are prefix-encoded into the key (a 1-byte marker, the table name, then each key field in fixed-width big-endian order), so the LSM's sorted order IS the index: no secondary structures, no per-query sorting.
+- a plan where every key field is pinned compiles to one exact key and runs as a plain `Get`.
+- a plan with key bounds compiles to a range seek; non-key predicates run as a residual filter over the rows the seek returns.
+- a plan with no key bounds reads the whole range and filters, honestly paying the decode cost.
+- range scans with a plan run through `ScanContext`, so cancellation stops the merge iterators mid-scan.
+
+Same box as the tables above (2-core Xeon, 100k rows loaded durable, 100k lookups each run):
+
+| query workload | result |
+|---|---|
+| compiled full-key lookup | ~8.6 µs/op (864ms for 100k) — same band as a raw `Get` (10.5 µs/op); the difference is row decoding |
+| range predicate over 10% of the keyspace | 3.1ms for 1,250 rows, vs 142ms to full-scan the db |
+| full scan + non-key filter | 282ms vs 142ms raw scan — the decode cost of turning entries into Go maps, paid only on the unindexed path |
+
+Benchmarks: `go run ./cmd/benchquery` in a workspace with this module checked out.
+
 ## Design
 
 ```
@@ -89,6 +126,7 @@ internal/core/    shared types (Entry, batches)
 internal/wal/     write-ahead log: write queue, group commit, crc32 recovery
 internal/memtable/ in-memory sorted table
 internal/sst/     SST format v2: blocks, index, bloom filter
+internal/query/   typed schemas, compiled plans, bounded scans
 internal/db/      the engine: LSM levels, compaction, transactions,
                   snapshots, backup/restore, file locking
 ```

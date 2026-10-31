@@ -308,19 +308,19 @@ func lastKeyInBlock(b []byte) ([]byte, error) {
 // Reader reads one SST file. Index is memory-resident; blocks are read
 // on demand with a tiny cache.
 type Reader struct {
-	f       *os.File
-	mm      []byte // whole file mapped read-only; blocks are subslices
-	index   []indexEntry
-	count   uint64
-	minSeq  uint64
-	maxSeq  uint64
-	mu      sync.Mutex
-	checked map[int64]bool // block offsets already crc-verified
+	f            *os.File
+	mm           []byte // whole file mapped read-only; blocks are subslices
+	index        []indexEntry
+	count        uint64
+	minSeq       uint64
+	maxSeq       uint64
+	mu           sync.Mutex
+	checked      map[int64]bool // block offsets already crc-verified
 	maxSeqInFile uint64
-	bloom      []byte // lazily loaded bloom payload (k byte + bits)
-	bloomOff   int64
-	bloomLen   uint64
-	firstKey   []byte
+	bloom        []byte // lazily loaded bloom payload (k byte + bits)
+	bloomOff     int64
+	bloomLen     uint64
+	firstKey     []byte
 }
 
 // Open opens an SST file for reading.

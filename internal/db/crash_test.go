@@ -18,11 +18,11 @@ import (
 // The parent SIGKILLs the child mid-run, reopens the database and
 // checks the strongest guarantee a kill -9 test can make:
 //
-//   1. the database opens cleanly and replays without error,
-//   2. every op whose Put returned (done log) is durable,
-//   3. nothing outside the intent log is visible, and
-//   4. the recovered state equals SOME prefix of the intent log
-//      (never a torn, reordered or half-applied mix).
+//  1. the database opens cleanly and replays without error,
+//  2. every op whose Put returned (done log) is durable,
+//  3. nothing outside the intent log is visible, and
+//  4. the recovered state equals SOME prefix of the intent log
+//     (never a torn, reordered or half-applied mix).
 //
 // kill -9 does not drop the page cache, so this harness exercises torn
 // writes, WAL replay and recovery; it cannot prove power-loss
