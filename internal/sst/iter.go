@@ -3,7 +3,7 @@ package sst
 import (
 	"errors"
 
-	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/faze/internal/core"
 )
 
 // BlockIter walks one SST file block by block. It is a core.Iterator

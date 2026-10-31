@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"gitlab.com/emperormk01/flint/internal/sst"
+	"gitlab.com/emperormk01/faze/internal/sst"
 )
 
 // TestVerifyHealthy: a quiescent, healthy directory verifies clean.

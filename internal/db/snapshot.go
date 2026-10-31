@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"sync"
 
-	"gitlab.com/emperormk01/flint/internal/core"
-	"gitlab.com/emperormk01/flint/internal/memtable"
+	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/memtable"
 )
 
 // Snapshot pins a read view at a fixed sequence number. Hold it while
@@ -149,7 +149,7 @@ func Restore(backupDir, dbDir string, opts Options) (*DB, error) {
 	}
 	for _, e := range ents {
 		if e.IsDir() {
-			return nil, fmt.Errorf("flint: unexpected dir in backup: %s", e.Name())
+			return nil, fmt.Errorf("faze: unexpected dir in backup: %s", e.Name())
 		}
 		b, err := os.ReadFile(filepath.Join(backupDir, e.Name()))
 		if err != nil {

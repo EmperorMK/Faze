@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/faze/internal/core"
 )
 
 // seedSST writes one valid table so the fuzzer starts from real format bytes.

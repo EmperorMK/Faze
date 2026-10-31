@@ -5,7 +5,7 @@ import (
 	"sort"
 	"sync"
 
-	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/faze/internal/core"
 )
 
 // Txn is an optimistic (OCC) transaction with snapshot isolation.

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/faze/internal/core"
 )
 
 // FuzzReplay feeds arbitrary bytes to the WAL recovery path. A corrupt

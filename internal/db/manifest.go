@@ -36,10 +36,10 @@ func readManifest(dir string) (*manifest, error) {
 		return nil, err
 	}
 	if m.Version > manifestVersion {
-		return nil, fmt.Errorf("flint: manifest format version %d is newer than this build (%d): %w", m.Version, manifestVersion, ErrFormat)
+		return nil, fmt.Errorf("faze: manifest format version %d is newer than this build (%d): %w", m.Version, manifestVersion, ErrFormat)
 	}
 	if m.Version != manifestVersion {
-		return nil, fmt.Errorf("flint: manifest version %d invalid", m.Version)
+		return nil, fmt.Errorf("faze: manifest version %d invalid", m.Version)
 	}
 	for len(m.Levels) == 0 {
 		m.Levels = [][]string{{}}

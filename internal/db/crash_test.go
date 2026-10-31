@@ -28,8 +28,8 @@ import (
 // writes, WAL replay and recovery; it cannot prove power-loss
 // durability. It is the same class of test bbolt and pebble run.
 func TestMain(m *testing.M) {
-	if os.Getenv("FLINT_CRASH_CHILD") == "1" {
-		parts := strings.Split(os.Getenv("FLINT_CRASH_SPEC"), "|")
+	if os.Getenv("FAZE_CRASH_CHILD") == "1" {
+		parts := strings.Split(os.Getenv("FAZE_CRASH_SPEC"), "|")
 		crashChild(parts[0], parts[1], parts[2], parts[3])
 		os.Exit(0)
 	}
@@ -120,8 +120,8 @@ func TestCrashKill9(t *testing.T) {
 
 			cmd := exec.Command(os.Args[0])
 			cmd.Env = append(os.Environ(),
-				"FLINT_CRASH_CHILD=1",
-				"FLINT_CRASH_SPEC="+strings.Join([]string{
+				"FAZE_CRASH_CHILD=1",
+				"FAZE_CRASH_SPEC="+strings.Join([]string{
 					dbDir, intentPath, donePath, strconv.Itoa(tr.keySpan)}, "|"),
 			)
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr

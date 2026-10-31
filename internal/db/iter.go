@@ -3,7 +3,7 @@ package db
 import (
 	"container/heap"
 
-	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/faze/internal/core"
 )
 
 // src wraps one iterator with a recency rank: rank 0 is the newest

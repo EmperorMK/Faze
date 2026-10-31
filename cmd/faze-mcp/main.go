@@ -1,5 +1,5 @@
-// Command flint-mcp is an MCP (Model Context Protocol) server that
-// exposes a flint database to agents over stdio: newline-delimited
+// Command faze-mcp is an MCP (Model Context Protocol) server that
+// exposes a faze database to agents over stdio: newline-delimited
 // JSON-RPC 2.0, no external dependencies.
 //
 // Tools: put, get, delete, scan, stats, verify, query.
@@ -8,7 +8,7 @@
 // {"b64": "..."} for binary content; query accepts a typed schema and
 // predicate list that compile to the same plans the Go API uses.
 //
-// Run: flint-mcp --dir /path/to/data
+// Run: faze-mcp --dir /path/to/data
 package main
 
 import (
@@ -22,8 +22,8 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"gitlab.com/emperormk01/flint/internal/db"
-	"gitlab.com/emperormk01/flint/internal/query"
+	"gitlab.com/emperormk01/faze/internal/db"
+	"gitlab.com/emperormk01/faze/internal/query"
 )
 
 type rpcReq struct {
@@ -42,7 +42,7 @@ type toolDef struct {
 var version = "0.1.0"
 
 func main() {
-	dir := flag.String("dir", "flint-data", "database directory")
+	dir := flag.String("dir", "faze-data", "database directory")
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory")
 	flag.Parse()
@@ -107,7 +107,7 @@ func main() {
 			writeResult(out, id, map[string]any{
 				"protocolVersion": p.ProtocolVersion,
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "flint", "version": version},
+				"serverInfo":      map[string]any{"name": "faze", "version": version},
 			})
 		case "ping":
 			writeResult(out, id, map[string]any{})
@@ -190,7 +190,7 @@ func tools() []toolDef {
 			},
 			"required": []string{"schema", "rows"},
 		}},
-		{Name: "query", Description: "run a typed query through flint's compiled plans. schema fields marked in_key are prefix-encoded into keys, so the LSM's sorted order is the index; key predicates become bounded seeks, others filter", InputSchema: map[string]any{
+		{Name: "query", Description: "run a typed query through faze's compiled plans. schema fields marked in_key are prefix-encoded into keys, so the LSM's sorted order is the index; key predicates become bounded seeks, others filter", InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"schema": schemaProp,

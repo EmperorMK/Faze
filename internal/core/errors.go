@@ -7,6 +7,6 @@ import "errors"
 // read failed.
 var ErrCorrupt = errors.New("corrupt data")
 
-// ErrFormat marks data written by a flint format version this build
+// ErrFormat marks data written by a faze format version this build
 // does not support (forward incompatibility).
 var ErrFormat = errors.New("data format not supported by this build")

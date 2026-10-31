@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"gitlab.com/emperormk01/flint/internal/sst"
-	"gitlab.com/emperormk01/flint/internal/wal"
+	"gitlab.com/emperormk01/faze/internal/sst"
+	"gitlab.com/emperormk01/faze/internal/wal"
 )
 
 // FileStatus is one file's integrity result from Verify.

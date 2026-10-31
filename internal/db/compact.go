@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 
-	"gitlab.com/emperormk01/flint/internal/core"
-	"gitlab.com/emperormk01/flint/internal/sst"
+	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/sst"
 )
 
 // runCompaction checks each level against its file-count trigger and
@@ -80,7 +80,7 @@ func (d *DB) compact(from, take int) {
 	// Commit the level swap atomically.
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if os.Getenv("FLINT_TRACE") != "" {
+	if os.Getenv("FAZE_TRACE") != "" {
 		fmt.Fprintf(os.Stderr, "TRACE compact from=%d src=%v next=%v outputs=%v\n", from, srcFiles, next, outputs)
 	}
 	removed := make(map[string]bool)
@@ -109,10 +109,10 @@ func (d *DB) compact(from, take int) {
 	d.levels[from+1] = append(d.levels[from+1], outputs...)
 	sort.Strings(d.levels[from+1])
 	if err := d.saveManifestLocked(); err != nil {
-		fmt.Fprintf(os.Stderr, "flint: compaction manifest: %v\n", err)
+		fmt.Fprintf(os.Stderr, "faze: compaction manifest: %v\n", err)
 		return
 	}
-	if os.Getenv("FLINT_TRACE") != "" {
+	if os.Getenv("FAZE_TRACE") != "" {
 		fmt.Fprintf(os.Stderr, "TRACE levels now %v\n", d.levels)
 	}
 	// The file is unlinked; open readers keep serving data (Linux keeps

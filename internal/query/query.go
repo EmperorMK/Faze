@@ -1,4 +1,4 @@
-// Package query is a thin compiled-query layer over flint's kv
+// Package query is a thin compiled-query layer over faze's kv
 // primitives. It does not touch the engine's hot path: a schema maps
 // rows onto key prefixes (the sorted key order is the index), a
 // compiled plan turns predicates into one seek range plus a residual
@@ -18,8 +18,8 @@ import (
 	"fmt"
 	"sort"
 
-	"gitlab.com/emperormk01/flint/internal/core"
-	"gitlab.com/emperormk01/flint/internal/db"
+	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/db"
 )
 
 // FieldType enumerates the field encodings the layer supports.

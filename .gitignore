@@ -1,7 +1,7 @@
 db.test
 *.bak
-flint
-flint-data/
+faze
+faze-data/
 db.test
 benchquery-data/
-flint-mcp
+faze-mcp

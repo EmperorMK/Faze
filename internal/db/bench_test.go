@@ -9,7 +9,7 @@ import (
 )
 
 func benchDB(b *testing.B, opts Options) (*DB, func()) {
-	dir, _ := os.MkdirTemp("", "flintbench")
+	dir, _ := os.MkdirTemp("", "fazebench")
 	opts.Dir = dir
 	d, err := Open(opts)
 	if err != nil {

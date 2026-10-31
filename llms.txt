@@ -1,4 +1,4 @@
-# flint
+# Faze
 
 A lightweight LSM key/value storage engine written from scratch in Go.
 Dependency-free, no cgo, single-process embedded storage: a crash-safe
@@ -18,18 +18,18 @@ plus ARCHITECTURE.md.
 
 ## For agents
 
-- `flint -json` on get/scan/stats/put/delete/verify emits machine-readable
+- `faze -json` on get/scan/stats/put/delete/verify emits machine-readable
   JSON on stdout; byte fields become strings when valid UTF-8 and base64
   `<field>_b64` fields otherwise. Exit codes: 0 success, 1 error or failed
   verify, 2 usage error.
 - Error handling: branch on sentinel errors with errors.Is —
   db.ErrNotFound, db.ErrConflict, db.ErrClosed, db.ErrLocked, db.ErrCorrupt.
-- `flint verify --dir DIR` checks every file offline and exits 1 on any
+- `faze verify --dir DIR` checks every file offline and exits 1 on any
   failure with a per-file FAIL report (JSON: {"ok":false,"bad":N,"files":[...]}).
 - Tuning profiles: `Options.ApplyProfile(p)` presets the knobs for a
   workload (balanced, hot-reads, bulk-ingest, low-memory; README section
   "Tuning profiles" has the full table). Profiles never touch durability.
-- `flint-mcp --dir DIR` is an MCP (Model Context Protocol) server over
+- `faze-mcp --dir DIR` is an MCP (Model Context Protocol) server over
   stdio: newline-delimited JSON-RPC 2.0, no external dependencies. Tools:
   put, get, delete, scan, stats, verify, insert, query. Byte arguments
   take a plain string or {"b64": "..."}; responses render bytes as
@@ -46,8 +46,8 @@ plus ARCHITECTURE.md.
 
 ## Layout
 
-- cmd/flint/          CLI and demo driver
-- cmd/flint-mcp/      MCP server exposing the engine to agents over stdio
+- cmd/faze/          CLI and demo driver
+- cmd/faze-mcp/      MCP server exposing the engine to agents over stdio
 - internal/core/      shared types (Entry, batches)
 - internal/wal/       write-ahead log: write queue, group commit, CRC recovery
 - internal/memtable/  in-memory sorted table

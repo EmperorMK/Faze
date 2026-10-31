@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"sort"
 
-	"gitlab.com/emperormk01/flint/internal/core"
-	"gitlab.com/emperormk01/flint/internal/memtable"
-	"gitlab.com/emperormk01/flint/internal/sst"
-	"gitlab.com/emperormk01/flint/internal/wal"
+	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/memtable"
+	"gitlab.com/emperormk01/faze/internal/sst"
+	"gitlab.com/emperormk01/faze/internal/wal"
 )
 
 // commit applies an already-validated batch: WAL, memtable, visibility.
@@ -21,7 +21,7 @@ func (d *DB) commit(entries []core.Entry, seq uint64) error {
 		rec.Entries = append(rec.Entries, e)
 	}
 	if err := d.wal.Append(rec); err != nil {
-		return fmt.Errorf("flint: wal append: %w", err)
+		return fmt.Errorf("faze: wal append: %w", err)
 	}
 	d.mu.Lock()
 	for _, e := range rec.Entries {
@@ -62,7 +62,7 @@ func (d *DB) flushOldest() {
 		d.mu.Unlock()
 
 		if err := d.writeSST(name, oldest); err != nil {
-			fmt.Fprintf(os.Stderr, "flint: flush %s: %v\n", name, err)
+			fmt.Fprintf(os.Stderr, "faze: flush %s: %v\n", name, err)
 			return
 		}
 		d.mu.Lock()
@@ -74,12 +74,12 @@ func (d *DB) flushOldest() {
 			}
 		}
 		d.levels[0] = append([]string{name}, d.levels[0]...)
-		if os.Getenv("FLINT_TRACE") != "" {
+		if os.Getenv("FAZE_TRACE") != "" {
 			fmt.Fprintf(os.Stderr, "TRACE flush name=%s immLen=%d\n", name, oldest.Len())
 		}
 		if err := d.saveManifestLocked(); err != nil {
 			d.mu.Unlock()
-			fmt.Fprintf(os.Stderr, "flint: manifest: %v\n", err)
+			fmt.Fprintf(os.Stderr, "faze: manifest: %v\n", err)
 			return
 		}
 		d.mu.Unlock()
@@ -90,7 +90,7 @@ func (d *DB) flushOldest() {
 		d.mu.Unlock()
 		if !pending {
 			if err := d.wal.TruncateEmpty(); err != nil {
-				fmt.Fprintf(os.Stderr, "flint: wal truncate: %v\n", err)
+				fmt.Fprintf(os.Stderr, "faze: wal truncate: %v\n", err)
 			}
 		}
 		_ = maxSeq

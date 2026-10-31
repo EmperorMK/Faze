@@ -1,4 +1,4 @@
-# flint
+# Faze
 
 A lightweight LSM key/value storage engine written from scratch in Go. Built to be read: the whole thing is a few thousand lines of dependency-free Go covering the parts a real engine needs — a crash-safe WAL, memtables and SSTables, tiered compaction, transactions with conflict detection, snapshots, and backups. Design cues taken from SQLite, BoltDB and Pebble, with speed as the first priority.
 
@@ -41,16 +41,16 @@ db2, _ := db.Open(db.Options{
 CLI:
 
 ```
-go build ./cmd/flint
-./flint --dir /tmp/mydata put key value
-./flint --dir /tmp/mydata get key
-./flint --dir /tmp/mydata scan k0 k9
-./flint --dir /tmp/mydata stats
-./flint --dir /tmp/mydata backup /tmp/backup.bak
-./flint --dir /tmp/mydata restore /tmp/backup.bak
-./flint --dir /tmp/mydata -nosync bench 500000
-./flint --dir /tmp/mydata -json get key        # machine-readable output
-./flint --dir /tmp/mydata -json verify
+go build ./cmd/faze
+./faze --dir /tmp/mydata put key value
+./faze --dir /tmp/mydata get key
+./faze --dir /tmp/mydata scan k0 k9
+./faze --dir /tmp/mydata stats
+./faze --dir /tmp/mydata backup /tmp/backup.bak
+./faze --dir /tmp/mydata restore /tmp/backup.bak
+./faze --dir /tmp/mydata -nosync bench 500000
+./faze --dir /tmp/mydata -json get key        # machine-readable output
+./faze --dir /tmp/mydata -json verify
 ```
 
 `-json` works on get, scan, stats, put, delete and verify: structured
@@ -74,7 +74,7 @@ Benchmarks: `go test -bench . ./internal/db`.
 
 Same box, same workload, no engine tuning, one representative run each (values are 100 bytes, keys are 8-byte integers):
 
-| workload | flint | bbolt | pebble |
+| workload | faze | bbolt | pebble |
 |---|---|---|---|
 | 100k async puts | 797ms | 10.9s | 247ms |
 | 100k point gets | 327ms | 397ms | 1.42s |
@@ -84,10 +84,10 @@ Same box, same workload, no engine tuning, one representative run each (values a
 
 Reading it honestly:
 
-- durable write speed on this box is the fsync floor, not code: all three engines land in the same band single-threaded. The gap that matters is parallel durable writes, where pebble's group commit is well ahead of flint's and bbolt (which serializes all writers) trails everything.
-- flint wins point reads outright.
-- the full-scan number favors bbolt, which walks a cursor without building a result; flint's Scan materializes the whole range as a slice, so part of its 142ms is allocation.
-- flint's async write path is about 13x faster than bbolt's and in the same band as pebble's. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
+- durable write speed on this box is the fsync floor, not code: all three engines land in the same band single-threaded. The gap that matters is parallel durable writes, where pebble's group commit is well ahead of faze's and bbolt (which serializes all writers) trails everything.
+- faze wins point reads outright.
+- the full-scan number favors bbolt, which walks a cursor without building a result; faze's Scan materializes the whole range as a slice, so part of its 142ms is allocation.
+- faze's async write path is about 13x faster than bbolt's and in the same band as pebble's. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
 
 ## Query layer
 
@@ -127,14 +127,14 @@ Benchmarks: `go run ./cmd/benchquery` in a workspace with this module checked ou
 
 ## Agent friendliness
 
-flint is built to be operated by tools, not only by humans:
+faze is built to be operated by tools, not only by humans:
 
-- `flint-mcp --dir DIR` exposes the engine over the Model Context
+- `faze-mcp --dir DIR` exposes the engine over the Model Context
   Protocol (stdio, newline-delimited JSON-RPC, zero dependencies), with
   tools for put/get/delete/scan/stats/verify plus schema-typed insert
   and query. Point an MCP client at the binary and it can read, write
   and verify the database with no custom glue.
-- `flint -json` on get/scan/stats/put/delete/verify emits machine-readable
+- `faze -json` on get/scan/stats/put/delete/verify emits machine-readable
   JSON; byte fields render as strings when valid UTF-8 and base64
   `<field>_b64` otherwise. Exit codes: 0 success, 1 error or failed
   verify, 2 usage error.
@@ -143,19 +143,19 @@ flint is built to be operated by tools, not only by humans:
 
 ## Tuning profiles
 
-Picking knobs one at a time is work, so flint ships four named presets.
+Picking knobs one at a time is work, so faze ships four named presets.
 Pass one at setup and the engine shapes itself for that workload:
 
 ```go
-opts := db.Options{Dir: "/data/flint"}
+opts := db.Options{Dir: "/data/faze"}
 if err := opts.ApplyProfile(db.ProfileHotReads); err != nil { ... }
 // any single knob can still be overridden after the profile
 opts.MemTableSize = 8 << 20
 d := db.Open(opts)
 ```
 
-On the CLI: `flint -dir /data/flint -profile hot-reads ...` (same for
-`flint-mcp --profile`). Profiles never touch durability (`NoSync`,
+On the CLI: `faze -dir /data/faze -profile hot-reads ...` (same for
+`faze-mcp --profile`). Profiles never touch durability (`NoSync`,
 `WALBufferKB`): that choice stays yours. Files already on disk keep the
 parameters they were written with; a profile shapes behavior at open.
 
@@ -212,7 +212,7 @@ directly when a workload sits between presets.
 ## Design
 
 ```
-cmd/flint/        CLI and demo driver
+cmd/faze/        CLI and demo driver
 internal/core/    shared types (Entry, batches)
 internal/wal/     write-ahead log: write queue, group commit, crc32 recovery
 internal/memtable/ in-memory sorted table

@@ -1,4 +1,4 @@
-// Package db implements Flint, a small LSM-tree key/value engine with
+// Package db implements Faze, a small LSM-tree key/value engine with
 // WAL-backed crash recovery, MVCC transactions and leveled compaction.
 package db
 
@@ -14,10 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"gitlab.com/emperormk01/flint/internal/core"
-	"gitlab.com/emperormk01/flint/internal/memtable"
-	"gitlab.com/emperormk01/flint/internal/sst"
-	"gitlab.com/emperormk01/flint/internal/wal"
+	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/memtable"
+	"gitlab.com/emperormk01/faze/internal/sst"
+	"gitlab.com/emperormk01/faze/internal/wal"
 )
 
 // Options configures a database.
@@ -79,7 +79,7 @@ type Logger interface {
 // logf emits an operational notice when a Logger is configured.
 func (d *DB) logf(format string, args ...any) {
 	if d.opts.Logger != nil {
-		d.opts.Logger.Printf("flint: "+format, args...)
+		d.opts.Logger.Printf("faze: "+format, args...)
 	}
 }
 
@@ -119,7 +119,7 @@ func Open(opts Options) (*DB, error) {
 	}
 	m, err := readManifest(opts.Dir)
 	if err != nil {
-		return nil, fmt.Errorf("flint: manifest: %w", err)
+		return nil, fmt.Errorf("faze: manifest: %w", err)
 	}
 	if len(m.Levels) < opts.MaxLevel {
 		levels := make([][]string, opts.MaxLevel)
@@ -139,14 +139,14 @@ func Open(opts Options) (*DB, error) {
 	// same dir is refused instead of corrupting it (boltdb discipline).
 	lf, err := os.OpenFile(filepath.Join(opts.Dir, "LOCK"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("flint: lock: %w", err)
+		return nil, fmt.Errorf("faze: lock: %w", err)
 	}
 	// POSIX record locks: another PROCESS is refused, but a second open
 	// inside this process succeeds (crash-recovery reopens work), and the
 	// OS drops the lock if the process dies.
 	if err := fcntlLock(lf, syscall.F_WRLCK); err != nil {
 		lf.Close()
-		return nil, fmt.Errorf("flint: %s: %w", opts.Dir, ErrLocked)
+		return nil, fmt.Errorf("faze: %s: %w", opts.Dir, ErrLocked)
 	}
 	d.lockFile = lf
 
@@ -154,7 +154,7 @@ func Open(opts Options) (*DB, error) {
 	for lv, files := range d.levels {
 		for _, f := range files {
 			if _, err := os.Stat(filepath.Join(opts.Dir, f)); err != nil {
-				return nil, fmt.Errorf("flint: level %d file %s: %w", lv, f, err)
+				return nil, fmt.Errorf("faze: level %d file %s: %w", lv, f, err)
 			}
 		}
 	}
@@ -163,7 +163,7 @@ func Open(opts Options) (*DB, error) {
 	walPath := wal.SegmentPath(opts.Dir)
 	recs, good, err := wal.Replay(walPath)
 	if err != nil {
-		return nil, fmt.Errorf("flint: wal replay: %w", err)
+		return nil, fmt.Errorf("faze: wal replay: %w", err)
 	}
 	d.mem = memtable.New()
 	maxSeq := m.MaxSeq
@@ -177,7 +177,7 @@ func Open(opts Options) (*DB, error) {
 	}
 	if good < walSize(walPath) {
 		if err := wal.TruncateTo(walPath, good); err != nil {
-			return nil, fmt.Errorf("flint: wal truncate: %w", err)
+			return nil, fmt.Errorf("faze: wal truncate: %w", err)
 		}
 	}
 	d.logf("recovery: wal corrupt tail truncated to %d bytes", good)
@@ -432,7 +432,7 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 				d.mu.RUnlock()
 				return nil, err
 			}
-			if os.Getenv("FLINT_TRACE") != "" {
+			if os.Getenv("FAZE_TRACE") != "" {
 				minS, maxS := r.SeqRange()
 				fmt.Fprintf(os.Stderr, "TRACE scan src %s count=%d seq=[%d,%d] nblocks=%d\n", f, r.Count(), minS, maxS, r.NumBlocks())
 			}

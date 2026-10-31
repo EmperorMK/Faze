@@ -7,7 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"gitlab.com/emperormk01/flint/internal/core"
+	"gitlab.com/emperormk01/faze/internal/core"
 )
 
 const (

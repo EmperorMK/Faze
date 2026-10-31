@@ -1,4 +1,4 @@
-// Command flint is a CLI and demo driver for the flint LSM key/value engine.
+// Command faze is a CLI and demo driver for the faze LSM key/value engine.
 //
 // Every data-reading subcommand accepts a -json flag that emits
 // machine-readable output on stdout, for agents and scripts that would
@@ -20,11 +20,11 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gitlab.com/emperormk01/flint/internal/db"
+	"gitlab.com/emperormk01/faze/internal/db"
 )
 
 func main() {
-	dir := flag.String("dir", "flint-data", "database directory")
+	dir := flag.String("dir", "faze-data", "database directory")
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory (README, Tuning profiles)")
 	jsonOut := flag.Bool("json", false, "emit machine-readable JSON on stdout (get, scan, stats, verify, put, delete)")
@@ -76,7 +76,7 @@ func main() {
 	opts := db.Options{Dir: *dir, NoSync: *nosync}
 	if *profile != "" {
 		if err := opts.ApplyProfile(db.Profile(*profile)); err != nil {
-			fmt.Fprintln(os.Stderr, "flint:", err)
+			fmt.Fprintln(os.Stderr, "faze:", err)
 			os.Exit(2)
 		}
 	}
@@ -260,17 +260,17 @@ func fatal(err error) {
 var _ = sort.Strings
 
 func usage() {
-	fmt.Fprint(os.Stderr, `flint - a tiny LSM key/value database
+	fmt.Fprint(os.Stderr, `faze - a tiny LSM key/value database
 
-  flint --dir DIR put KEY VALUE
-  flint --dir DIR get KEY
-  flint --dir DIR delete KEY
-  flint --dir DIR scan START END
-  flint --dir DIR stats
-  flint --dir DIR backup DSTDIR
-  flint --dir DIR restore BACKUPDIR NEWDIR
-  flint --dir DIR bench N
-  flint --dir DIR demo
+  faze --dir DIR put KEY VALUE
+  faze --dir DIR get KEY
+  faze --dir DIR delete KEY
+  faze --dir DIR scan START END
+  faze --dir DIR stats
+  faze --dir DIR backup DSTDIR
+  faze --dir DIR restore BACKUPDIR NEWDIR
+  faze --dir DIR bench N
+  faze --dir DIR demo
 
   add -json to get, scan, stats, put and delete for machine-readable
   output on stdout (agents and scripts); binary keys/values are emitted

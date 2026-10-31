@@ -1,4 +1,4 @@
-# flint architecture
+# faze architecture
 
 The invariants, stated explicitly. Everything here is enforced by tests;
 where a behavior is a policy decision it is labeled as one.
@@ -6,7 +6,7 @@ where a behavior is a policy decision it is labeled as one.
 ## Layout
 
 ```
-cmd/flint/        CLI, verify, bench, demo
+cmd/faze/        CLI, verify, bench, demo
 internal/core/    Entry, compare, batch types
 internal/wal/     write-ahead log: write queue, group commit, CRC32 recovery
 internal/memtable/ in-memory sorted table
@@ -50,7 +50,7 @@ mmap and entry decoding reuses pooled buffers.
   byte-for-byte mid-file by tests.
 - SSTables: a block failing its CRC (or a bad footer) makes Get/Scan
   return ErrCorrupt rather than a silent miss. A corrupt table never lies.
-- `flint verify` checks the manifest, every SST (footer, index, block
+- `faze verify` checks the manifest, every SST (footer, index, block
   CRCs, bloom) including orphan files, and WAL replayability, offline.
 
 ## Error taxonomy
@@ -98,7 +98,7 @@ reads. There are no MVCC multi-version reads yet.
 
 ## Agent contract
 
-- `flint -json` output shape: see llms.txt. Put/delete return
+- `faze -json` output shape: see llms.txt. Put/delete return
   {"ok":true,"key":...}; get returns {"found":bool,"key":...,"value":...};
   scan returns {"count":N,"entries":[...]}; stats returns levels with
   {"level","files","bytes"} plus wal_bytes, memtable_bytes, visible_seq;

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"gitlab.com/emperormk01/flint/internal/db"
+	"gitlab.com/emperormk01/faze/internal/db"
 )
 
 func testSchema() Schema {
