@@ -26,6 +26,15 @@ plus ARCHITECTURE.md.
   db.ErrNotFound, db.ErrConflict, db.ErrClosed, db.ErrLocked, db.ErrCorrupt.
 - `flint verify --dir DIR` checks every file offline and exits 1 on any
   failure with a per-file FAIL report (JSON: {"ok":false,"bad":N,"files":[...]}).
+- `flint-mcp --dir DIR` is an MCP (Model Context Protocol) server over
+  stdio: newline-delimited JSON-RPC 2.0, no external dependencies. Tools:
+  put, get, delete, scan, stats, verify, insert, query. Byte arguments
+  take a plain string or {"b64": "..."}; responses render bytes as
+  {"v": "..."} when UTF-8, {"v_b64": "..."} otherwise. insert/query take
+  a typed schema {"table", "fields":[{"name","type","in_key"}]} plus
+  predicates {"field","op","value"} (ops: eq ne gt ge lt le) and run the
+  same compiled plans the Go API uses. A db is locked to one process:
+  keep the MCP server the sole writer of its data directory.
 - Every scan can be canceled through ScanContext; the merge iterators
   stop mid-scan.
 - Durable writes are the default; NoSync trades durability for speed.
@@ -35,6 +44,7 @@ plus ARCHITECTURE.md.
 ## Layout
 
 - cmd/flint/          CLI and demo driver
+- cmd/flint-mcp/      MCP server exposing the engine to agents over stdio
 - internal/core/      shared types (Entry, batches)
 - internal/wal/       write-ahead log: write queue, group commit, CRC recovery
 - internal/memtable/  in-memory sorted table

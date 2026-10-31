@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- Added `cmd/flint-mcp`: an MCP (Model Context Protocol) server over
+  stdio, zero dependencies, exposing put/get/delete/scan/stats/verify
+  plus schema-typed insert and query to agents. Byte arguments accept
+  strings or base64; the schema-typed tools run the same compiled plans
+  as the Go API.
 
 - Added: agent-friendly CLI: `-json` on get, scan, stats, put, delete and verify emits machine-readable JSON (byte fields are strings when valid UTF-8, base64 `<field>_b64` otherwise); `llms.txt` and `ARCHITECTURE.md` document the invariants, output shapes and exit codes.
 - Added: query layer (`internal/query`): typed schemas, prefix-encoded keys, compiled plans. Full-key plans run as a single `Get`; bounded plans run as range seeks over the LSM's order; residual predicates filter in Go. Plan equivalence is tested against brute-force filtering, plus ordering and round-trip tests.

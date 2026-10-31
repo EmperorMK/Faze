@@ -127,16 +127,19 @@ Benchmarks: `go run ./cmd/benchquery` in a workspace with this module checked ou
 
 ## Agent friendliness
 
-flint is built to be operated by agents as much as read by humans:
+flint is built to be operated by tools, not only by humans:
 
-- `-json` on the CLI (see Quick start) makes every data command
-  programmable; `verify` exits 1 with a per-file failure report.
-- [llms.txt](llms.txt) orients a reader (human or model) in one page.
-- [ARCHITECTURE.md](ARCHITECTURE.md) states the invariants explicitly:
-  write and read paths, the corruption policy, the error taxonomy,
-  concurrency rules, and the on-disk format.
-- Errors are a stable taxonomy of sentinels; branch with `errors.Is`.
-- Scans honor context cancellation (`ScanContext`).
+- `flint-mcp --dir DIR` exposes the engine over the Model Context
+  Protocol (stdio, newline-delimited JSON-RPC, zero dependencies), with
+  tools for put/get/delete/scan/stats/verify plus schema-typed insert
+  and query. Point an MCP client at the binary and it can read, write
+  and verify the database with no custom glue.
+- `flint -json` on get/scan/stats/put/delete/verify emits machine-readable
+  JSON; byte fields render as strings when valid UTF-8 and base64
+  `<field>_b64` otherwise. Exit codes: 0 success, 1 error or failed
+  verify, 2 usage error.
+- `llms.txt` and `ARCHITECTURE.md` describe the whole behavior surface
+  for an agent that has never seen the code.
 
 ## Design
 

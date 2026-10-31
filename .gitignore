@@ -4,3 +4,4 @@ flint
 flint-data/
 db.test
 benchquery-data/
+flint-mcp
