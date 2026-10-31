@@ -1,2 +1,6 @@
 db.test
 *.bak
+flint
+flint-data/
+db.test
+benchquery-data/

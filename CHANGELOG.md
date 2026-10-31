@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added: agent-friendly CLI: `-json` on get, scan, stats, put, delete and verify emits machine-readable JSON (byte fields are strings when valid UTF-8, base64 `<field>_b64` otherwise); `llms.txt` and `ARCHITECTURE.md` document the invariants, output shapes and exit codes.
 - Added: query layer (`internal/query`): typed schemas, prefix-encoded keys, compiled plans. Full-key plans run as a single `Get`; bounded plans run as range seeks over the LSM's order; residual predicates filter in Go. Plan equivalence is tested against brute-force filtering, plus ordering and round-trip tests.
 - Added: `ScanContext` on the engine so plan-driven scans honor cancellation.
 - Fixed: a memtable holding many versions of one key flushed them out of key order and broke the SST writer. Flushes now keep only the newest version per key (regression test included).

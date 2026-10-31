@@ -49,7 +49,14 @@ go build ./cmd/flint
 ./flint --dir /tmp/mydata backup /tmp/backup.bak
 ./flint --dir /tmp/mydata restore /tmp/backup.bak
 ./flint --dir /tmp/mydata -nosync bench 500000
+./flint --dir /tmp/mydata -json get key        # machine-readable output
+./flint --dir /tmp/mydata -json verify
 ```
+
+`-json` works on get, scan, stats, put, delete and verify: structured
+output on stdout for agents and scripts. Byte fields are strings when
+valid UTF-8, base64 `<field>_b64` fields otherwise. Exit codes: 0
+success, 1 error or failed verify, 2 usage.
 
 ## Performance
 
@@ -117,6 +124,19 @@ Same box as the tables above (2-core Xeon, 100k rows loaded durable, 100k lookup
 | full scan + non-key filter | 282ms vs 142ms raw scan — the decode cost of turning entries into Go maps, paid only on the unindexed path |
 
 Benchmarks: `go run ./cmd/benchquery` in a workspace with this module checked out.
+
+## Agent friendliness
+
+flint is built to be operated by agents as much as read by humans:
+
+- `-json` on the CLI (see Quick start) makes every data command
+  programmable; `verify` exits 1 with a per-file failure report.
+- [llms.txt](llms.txt) orients a reader (human or model) in one page.
+- [ARCHITECTURE.md](ARCHITECTURE.md) states the invariants explicitly:
+  write and read paths, the corruption policy, the error taxonomy,
+  concurrency rules, and the on-disk format.
+- Errors are a stable taxonomy of sentinels; branch with `errors.Is`.
+- Scans honor context cancellation (`ScanContext`).
 
 ## Design
 

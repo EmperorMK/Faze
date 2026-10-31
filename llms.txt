@@ -1,0 +1,44 @@
+# flint
+
+A lightweight LSM key/value storage engine written from scratch in Go.
+Dependency-free, no cgo, single-process embedded storage: a crash-safe
+WAL with group commit, memtables, tiered SSTables with bloom filters and
+mmap reads, compaction, transactions with conflict detection, snapshots,
+backup/restore, a typed query layer, and a verify tool. Designed so the
+whole behavior surface can be understood and operated from this document
+plus ARCHITECTURE.md.
+
+## Start here
+
+- README.md: features, quick start, benchmarks, honest tradeoff notes.
+- ARCHITECTURE.md: the invariants — write path, read path, corruption
+  policy, error taxonomy, concurrency rules, on-disk layout.
+- CHANGELOG.md: versioned history of behavior changes.
+- LICENSE: project license.
+
+## For agents
+
+- `flint -json` on get/scan/stats/put/delete/verify emits machine-readable
+  JSON on stdout; byte fields become strings when valid UTF-8 and base64
+  `<field>_b64` fields otherwise. Exit codes: 0 success, 1 error or failed
+  verify, 2 usage error.
+- Error handling: branch on sentinel errors with errors.Is —
+  db.ErrNotFound, db.ErrConflict, db.ErrClosed, db.ErrLocked, db.ErrCorrupt.
+- `flint verify --dir DIR` checks every file offline and exits 1 on any
+  failure with a per-file FAIL report (JSON: {"ok":false,"bad":N,"files":[...]}).
+- Every scan can be canceled through ScanContext; the merge iterators
+  stop mid-scan.
+- Durable writes are the default; NoSync trades durability for speed.
+  The corruption policy (clean-prefix WAL replay, ErrCorrupt on bad SSTs)
+  is documented and tested — read ARCHITECTURE.md before relying on either.
+
+## Layout
+
+- cmd/flint/          CLI and demo driver
+- internal/core/      shared types (Entry, batches)
+- internal/wal/       write-ahead log: write queue, group commit, CRC recovery
+- internal/memtable/  in-memory sorted table
+- internal/sst/       SST format v2: blocks, index, bloom filter
+- internal/db/        the engine: LSM levels, compaction, transactions,
+                      snapshots, backup/restore, file locking, verify
+- internal/query/     typed schemas, prefix-encoded keys, compiled plans

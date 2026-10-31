@@ -1,8 +1,16 @@
 // Command flint is a CLI and demo driver for the flint LSM key/value engine.
+//
+// Every data-reading subcommand accepts a -json flag that emits
+// machine-readable output on stdout, for agents and scripts that would
+// otherwise scrape text. JSON byte fields are emitted as strings when
+// they are valid UTF-8 and as "<field>_b64" base64 fields otherwise,
+// so binary keys and values survive the round trip.
 package main
 
 import (
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -10,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"gitlab.com/emperormk01/flint/internal/db"
 )
@@ -17,6 +26,7 @@ import (
 func main() {
 	dir := flag.String("dir", "flint-data", "database directory")
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
+	jsonOut := flag.Bool("json", false, "emit machine-readable JSON on stdout (get, scan, stats, verify, put, delete)")
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {
@@ -26,18 +36,33 @@ func main() {
 		sts, err := db.Verify(*dir)
 		fatal(err)
 		bad := 0
+		files := make([]map[string]any, 0, len(sts))
 		for _, st := range sts {
-			switch {
-			case st.Err != nil:
-				fmt.Printf("FAIL %-16s %-9s %v\n", st.Name, st.Kind, st.Err)
+			f := map[string]any{"name": st.Name, "kind": st.Kind, "ok": st.Err == nil}
+			if st.Err != nil {
+				f["error"] = st.Err.Error()
 				bad++
-			default:
+			}
+			if st.Note != "" {
+				f["note"] = st.Note
+			}
+			files = append(files, f)
+			if *jsonOut {
+				continue
+			}
+			if st.Err != nil {
+				fmt.Printf("FAIL %-16s %-9s %v\n", st.Name, st.Kind, st.Err)
+			} else {
 				note := ""
 				if st.Note != "" {
 					note = " (" + st.Note + ")"
 				}
 				fmt.Printf("ok   %-16s %-9s%s\n", st.Name, st.Kind, note)
 			}
+		}
+		if *jsonOut {
+			emit(map[string]any{"ok": bad == 0, "bad": bad, "files": files})
+			return
 		}
 		if bad > 0 {
 			fmt.Printf("verify: %d file(s) failed\n", bad)
@@ -55,10 +80,25 @@ func main() {
 	case "put":
 		need(args, 3)
 		fatal(d.Put([]byte(args[1]), []byte(args[2])))
-		fmt.Printf("ok %s\n", args[1])
+		if *jsonOut {
+			emit(map[string]any{"ok": true, "key": enc([]byte(args[1]))})
+		} else {
+			fmt.Printf("ok %s\n", args[1])
+		}
 	case "get":
 		need(args, 2)
 		v, err := d.Get([]byte(args[1]))
+		if *jsonOut {
+			switch {
+			case err == nil:
+				emit(map[string]any{"found": true, "key": enc([]byte(args[1])), "value": enc(v)})
+			case err == db.ErrNotFound:
+				emit(map[string]any{"found": false, "key": enc([]byte(args[1]))})
+			default:
+				fatal(err)
+			}
+			return
+		}
 		if err == db.ErrNotFound {
 			fmt.Println("not found")
 			return
@@ -68,16 +108,38 @@ func main() {
 	case "delete":
 		need(args, 2)
 		fatal(d.Delete([]byte(args[1])))
-		fmt.Printf("deleted %s\n", args[1])
+		if *jsonOut {
+			emit(map[string]any{"ok": true, "key": enc([]byte(args[1]))})
+		} else {
+			fmt.Printf("deleted %s\n", args[1])
+		}
 	case "scan":
 		need(args, 3)
 		ents, err := d.Scan([]byte(args[1]), []byte(args[2]))
 		fatal(err)
+		if *jsonOut {
+			entries := make([]map[string]any, 0, len(ents))
+			for _, e := range ents {
+				entries = append(entries, map[string]any{"key": enc(e.Key), "value": enc(e.Value)})
+			}
+			emit(map[string]any{"count": len(ents), "entries": entries})
+			return
+		}
 		for _, e := range ents {
 			fmt.Printf("%s = %s\n", e.Key, e.Value)
 		}
 	case "stats":
-		fmt.Print(d.Stats().String())
+		st := d.Stats()
+		if *jsonOut {
+			levels := make([]map[string]any, 0, len(st.Levels))
+			for _, l := range st.Levels {
+				levels = append(levels, map[string]any{"level": l.Level, "files": l.Files, "bytes": l.Bytes})
+			}
+			emit(map[string]any{"levels": levels, "wal_bytes": st.WALBytes,
+				"memtable_bytes": st.MemtableBytes, "visible_seq": st.VisibleSeq})
+			return
+		}
+		fmt.Print(st.String())
 	case "backup":
 		need(args, 2)
 		start := time.Now()
@@ -102,6 +164,25 @@ func main() {
 	default:
 		usage()
 	}
+}
+
+// enc renders a byte field for JSON: a string when the bytes are valid
+// UTF-8, a base64 "<name>_b64" field otherwise. Callers merge the
+// returned map under the field name.
+func enc(b []byte) map[string]any {
+	if utf8.Valid(b) {
+		return map[string]any{"v": string(b)}
+	}
+	return map[string]any{"v_b64": base64.StdEncoding.EncodeToString(b)}
+}
+
+func emit(v any) {
+	buf, err := json.Marshal(v)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(buf))
 }
 
 func runBench(d *db.DB, n int) {
@@ -182,6 +263,10 @@ func usage() {
   flint --dir DIR restore BACKUPDIR NEWDIR
   flint --dir DIR bench N
   flint --dir DIR demo
+
+  add -json to get, scan, stats, put and delete for machine-readable
+  output on stdout (agents and scripts); binary keys/values are emitted
+  as base64 "<field>_b64" fields.
 `)
 	os.Exit(2)
 }
