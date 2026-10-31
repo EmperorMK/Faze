@@ -100,7 +100,7 @@ func (d *DB) flushOldest() {
 // writeSST materializes a memtable into a level-0 SST file.
 func (d *DB) writeSST(name string, m *memtable.Memtable) error {
 	path := filepath.Join(d.opts.Dir, name)
-	w, err := sst.NewWriter(path, d.opts.BlockSize)
+	w, err := sst.NewWriter(path, d.opts.BlockSize, d.enc)
 	if err != nil {
 		return err
 	}
@@ -136,7 +136,7 @@ func (d *DB) saveManifestLocked() error {
 	if s := d.visibleSeq.Load(); s > d.manifest.MaxSeq {
 		d.manifest.MaxSeq = s
 	}
-	return writeManifest(d.opts.Dir, d.manifest)
+	return writeManifest(d.opts.Dir, d.manifest, d.enc)
 }
 
 // maybeCompact nudges the background compaction worker.

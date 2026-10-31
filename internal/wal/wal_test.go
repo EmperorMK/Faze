@@ -9,7 +9,7 @@ import (
 
 func TestAppendReplayRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
-	w, err := Open(path, false)
+	w, err := Open(path, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestAppendReplayRoundTrip(t *testing.T) {
 	}
 	w.Close()
 
-	got, good, err := Replay(path)
+	got, good, err := Replay(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestAppendReplayRoundTrip(t *testing.T) {
 
 func TestTornTailIsDetectedAndTruncated(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal.log")
-	w, _ := Open(path, false)
+	w, _ := Open(path, false, nil)
 	if err := w.Append(Record{Seq: 1, Entries: []core.Entry{{Key: []byte("a"), Value: []byte("1"), Seq: 1, Kind: core.KindPut}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestTornTailIsDetectedAndTruncated(t *testing.T) {
 	if err := TruncateTo(path, st/2); err != nil {
 		t.Fatal(err)
 	}
-	recs, good, err := Replay(path)
+	recs, good, err := Replay(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestTornTailIsDetectedAndTruncated(t *testing.T) {
 	if err := TruncateTo(path, good); err != nil {
 		t.Fatal(err)
 	}
-	recs2, good2, err := Replay(path)
+	recs2, good2, err := Replay(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

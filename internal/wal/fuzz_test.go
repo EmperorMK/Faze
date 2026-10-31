@@ -12,7 +12,7 @@ import (
 // or truncated segment may yield an error, but must never panic.
 func FuzzReplay(f *testing.F) {
 	dir := f.TempDir()
-	w, err := Open(filepath.Join(dir, "wal.log"), true)
+	w, err := Open(filepath.Join(dir, "wal.log"), true, nil)
 	if err != nil {
 		f.Fatalf("build seed wal: %v", err)
 	}
@@ -41,7 +41,7 @@ func FuzzReplay(f *testing.F) {
 		if err := os.WriteFile(path, data, 0644); err != nil {
 			t.Skip()
 		}
-		recs, _, _ := Replay(path)
+		recs, _, _ := Replay(path, nil)
 		for _, r := range recs {
 			for _, e := range r.Entries {
 				_ = e.Key

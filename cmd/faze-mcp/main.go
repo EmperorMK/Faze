@@ -20,9 +20,11 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"gitlab.com/emperormk01/faze/internal/db"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 	"gitlab.com/emperormk01/faze/internal/query"
 )
 
@@ -45,7 +47,14 @@ func main() {
 	dir := flag.String("dir", "faze-data", "database directory")
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory")
+	keyfile := flag.String("keyfile", "", "file holding the encryption key; FAZE_MASTER_KEY env is used when this is unset")
 	flag.Parse()
+	var err error
+	encCfg, err = loadEncryptionKey(*keyfile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "faze-mcp:", err)
+		os.Exit(2)
+	}
 	dataDir = *dir
 
 	var (
@@ -54,7 +63,7 @@ func main() {
 	)
 	open := func() (*db.DB, error) {
 		if store == nil && openErr == nil {
-			opts := db.Options{Dir: *dir, NoSync: *nosync}
+			opts := db.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
 			if *profile != "" {
 				if err := opts.ApplyProfile(db.Profile(*profile)); err != nil {
 					return nil, err
@@ -241,7 +250,7 @@ func callTool(open func() (*db.DB, error), name string, args json.RawMessage) ma
 	}
 
 	if name == "verify" {
-		sts, err := db.Verify(dataDir)
+		sts, err := db.Verify(dataDir, encCfg)
 		if err != nil {
 			return fail("verify: %v", err)
 		}
@@ -349,6 +358,10 @@ func callTool(open func() (*db.DB, error), name string, args json.RawMessage) ma
 
 // dataDir is the --dir value, used by the offline verify tool.
 var dataDir string
+
+// encCfg is the resolved encryption key, set at startup from
+// -keyfile or FAZE_MASTER_KEY; nil = plaintext mode.
+var encCfg *encrypt.Config
 
 // b64able renders bytes as a string when valid UTF-8, base64 otherwise.
 func b64able(b []byte) map[string]any {
@@ -538,4 +551,34 @@ func coerce(s query.Schema, field string, v any) (any, error) {
 		return nil, fmt.Errorf("unknown field %q", field)
 	}
 	return nil, fmt.Errorf("value does not match field type")
+}
+
+// loadEncryptionKey resolves the master key from -keyfile or the
+// FAZE_MASTER_KEY environment variable. nil (plaintext mode) is valid.
+func loadEncryptionKey(path string) (*encrypt.Config, error) {
+	var material []byte
+	switch {
+	case path != "":
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("keyfile: %w", err)
+		}
+		if len(b) == 32 {
+			material = b
+		} else {
+			material = []byte(strings.TrimSpace(string(b)))
+		}
+	default:
+		if env := os.Getenv("FAZE_MASTER_KEY"); env != "" {
+			material = []byte(env)
+		}
+	}
+	if material == nil {
+		return nil, nil
+	}
+	cfg, err := encrypt.NewConfig(material)
+	if err != nil {
+		return nil, fmt.Errorf("encryption key: %w", err)
+	}
+	return cfg, nil
 }

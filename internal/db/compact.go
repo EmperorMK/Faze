@@ -248,7 +248,7 @@ func (d *DB) mergeInto(target int, readers []*sst.Reader, minSnap uint64, bottom
 			}
 			name = d.nextFileID()
 			var err error
-			w, err = sst.NewWriter(filepath.Join(d.opts.Dir, name), d.opts.BlockSize)
+			w, err = sst.NewWriter(filepath.Join(d.opts.Dir, name), d.opts.BlockSize, d.enc)
 			if err != nil {
 				return nil, err
 			}

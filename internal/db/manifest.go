@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 )
 
 // manifestVersion is the on-disk manifest format this build writes and
@@ -23,7 +26,9 @@ type manifest struct {
 
 const manifestName = "MANIFEST"
 
-func readManifest(dir string) (*manifest, error) {
+// readManifest reads the catalog. cfg decrypts an encrypted manifest; a
+// nil cfg on an encrypted manifest is refused (encrypt.ErrEncrypted).
+func readManifest(dir string, cfg *encrypt.Config) (*manifest, error) {
 	b, err := os.ReadFile(filepath.Join(dir, manifestName))
 	if os.IsNotExist(err) {
 		return &manifest{Version: manifestVersion, Levels: make([][]string, 1)}, nil
@@ -31,8 +36,28 @@ func readManifest(dir string) (*manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if encrypt.IsEncrypted(b) {
+		if cfg == nil {
+			return nil, fmt.Errorf("%s: %w", manifestName, encrypt.ErrEncrypted)
+		}
+		hl, err := encrypt.HeaderLen(b)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", manifestName, err)
+		}
+		fc, err := cfg.OpenFile(b[:hl], encrypt.ScopeManifest)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", manifestName, err)
+		}
+		b, err = fc.Open(b[hl:], nil)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", manifestName, err)
+		}
+	}
 	var m manifest
 	if err := json.Unmarshal(b, &m); err != nil {
+		if _, corrupt := err.(*json.SyntaxError); corrupt {
+			return nil, fmt.Errorf("%s: %w", manifestName, core.ErrCorrupt)
+		}
 		return nil, err
 	}
 	if m.Version > manifestVersion {
@@ -48,10 +73,20 @@ func readManifest(dir string) (*manifest, error) {
 }
 
 // writeManifest atomically replaces the manifest (tmp file + rename).
-func writeManifest(dir string, m *manifest) error {
+// With cfg set the manifest is sealed under a fresh per-write data key
+// (envelope, encrypt.ScopeManifest) before it lands.
+func writeManifest(dir string, m *manifest, cfg *encrypt.Config) error {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
+	}
+	if cfg != nil {
+		fc, hdr, err := cfg.NewFile(encrypt.ScopeManifest)
+		if err != nil {
+			return err
+		}
+		blob := fc.Seal(b, nil)
+		b = append(append([]byte{}, hdr...), blob...)
 	}
 	tmp := filepath.Join(dir, manifestName+".tmp")
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {

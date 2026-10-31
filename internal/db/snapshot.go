@@ -134,7 +134,10 @@ func (d *DB) Backup(dstDir string) error {
 		dst.Close()
 	}
 	bm := &manifest{Version: 1, NextFileID: 0, Levels: lvCopy, MaxSeq: maxSeq}
-	return writeManifest(dstDir, bm)
+	// The backup carries the same encryption as the source: its SST/WAL
+	// files are byte copies, so its manifest must be readable under the
+	// same key (plaintext when the source is plaintext).
+	return writeManifest(dstDir, bm, d.enc)
 }
 
 // Restore copies a backup directory into a fresh database directory and

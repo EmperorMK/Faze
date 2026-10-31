@@ -43,6 +43,17 @@ plus ARCHITECTURE.md.
 - Durable writes are the default; NoSync trades durability for speed.
   The corruption policy (clean-prefix WAL replay, ErrCorrupt on bad SSTs)
   is documented and tested — read ARCHITECTURE.md before relying on either.
+- At-rest encryption: pass `-keyfile FILE` (or `FAZE_MASTER_KEY` env) to
+  any `faze`/`faze-mcp` command on an encrypted database, or set
+  `Options.Encryption` (encrypt.NewConfig(keyMaterial), any passphrase or
+  32 raw bytes) in Go. Every file the engine writes is sealed
+  AES-256-GCM under a per-file data key wrapped by your master key; the
+  key never touches disk. Opening without the key fails with
+  db.ErrEncrypted, the wrong key with db.ErrWrongKey. A plaintext
+  database opened with a key keeps old files plaintext and seals new
+  ones; backups carry their source's encryption; verify takes the same
+  key. Costs ~6µs of CPU per write, reads unchanged (README section
+  "Encryption at rest" has the full contract and numbers).
 
 ## Layout
 
@@ -51,7 +62,9 @@ plus ARCHITECTURE.md.
 - internal/core/      shared types (Entry, batches)
 - internal/wal/       write-ahead log: write queue, group commit, CRC recovery
 - internal/memtable/  in-memory sorted table
-- internal/sst/       SST format v2: blocks, index, bloom filter
+- internal/encrypt/   at-rest encryption: AES-256-GCM envelope, key wrap
+- internal/sst/       SST format v3: blocks, index, bloom filter, optional
+                      per-file encryption
 - internal/db/        the engine: LSM levels, compaction, transactions,
                       snapshots, backup/restore, file locking, verify
 - internal/query/     typed schemas, prefix-encoded keys, compiled plans

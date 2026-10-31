@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 	"gitlab.com/emperormk01/faze/internal/sst"
 	"gitlab.com/emperormk01/faze/internal/wal"
 )
@@ -24,12 +25,12 @@ type FileStatus struct {
 // database: the manifest, every SST (footer, index, per-block CRCs,
 // bloom filter) including orphans on disk, and the WAL's replayable
 // prefix. It never writes; run it on a quiescent database.
-func Verify(dir string) ([]FileStatus, error) {
+func Verify(dir string, cfg *encrypt.Config) ([]FileStatus, error) {
 	var out []FileStatus
 	seen := map[string]bool{}
 	orphan := map[string]bool{}
 
-	m, err := readManifest(dir)
+	m, err := readManifest(dir, cfg)
 	if err != nil {
 		out = append(out, FileStatus{Name: manifestName, Kind: "manifest", Err: err})
 	} else {
@@ -78,7 +79,7 @@ func Verify(dir string) ([]FileStatus, error) {
 		p := filepath.Join(dir, name)
 		if _, err := os.Stat(p); err != nil {
 			st.Err = fmt.Errorf("listed in manifest: %w", err)
-		} else if err := sst.VerifyFile(p); err != nil {
+		} else if err := sst.VerifyFile(p, cfg); err != nil {
 			st.Err = err
 		} else {
 			st.OK = true
@@ -92,7 +93,7 @@ func Verify(dir string) ([]FileStatus, error) {
 	walPath := wal.SegmentPath(dir)
 	if _, err := os.Stat(walPath); err == nil {
 		st := FileStatus{Name: filepath.Base(walPath), Kind: "wal"}
-		recs, good, err := wal.Replay(walPath)
+		recs, good, err := wal.Replay(walPath, cfg)
 		size := walSize(walPath)
 		switch {
 		case err != nil:

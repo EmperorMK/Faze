@@ -2,7 +2,10 @@ package db
 
 import "errors"
 
-import "gitlab.com/emperormk01/faze/internal/core"
+import (
+	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
+)
 
 // Sentinel errors production callers branch on with errors.Is.
 
@@ -30,3 +33,12 @@ var ErrCorrupt = core.ErrCorrupt
 // ErrFormat is returned by Open when the data on disk was written by a
 // newer faze format version than this build understands.
 var ErrFormat = core.ErrFormat
+
+// ErrEncrypted is returned when encrypted data is opened without an
+// encryption key: the database (or one file in it) was written with
+// Options.Encryption set, and this process supplied none.
+var ErrEncrypted = encrypt.ErrEncrypted
+
+// ErrWrongKey is returned when data on disk was sealed under a
+// different master key than the one supplied.
+var ErrWrongKey = encrypt.ErrWrongKey

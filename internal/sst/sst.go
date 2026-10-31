@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -28,8 +29,10 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 var magic = [8]byte{'F', 'L', 'I', 'N', 'T', 'S', 'S', 'T'}
 
 const (
-	version    = 2
-	footerSize = 8 + 8*7 // magic + version/index/count/seqs/bloom offsets
+	version    = 3
+	footerSize = 8 + 8*9 // magic + version/index/count/seqs/bloom/flags/enc-hdr offsets
+
+	flagEncrypted = 1 << 0 // footer flags, field 8
 )
 
 // bloomBitsPerKey is the bloom filter size: ~1% false positives.
@@ -58,10 +61,13 @@ type Writer struct {
 	firstKey  []byte
 	offset    int64
 	err       error
+	fc        *encrypt.FileCipher // at-rest encryption; nil = plaintext file
 }
 
-// NewWriter opens path for writing.
-func NewWriter(path string, blockSize int) (*Writer, error) {
+// NewWriter opens path for writing. cfg enables at-rest encryption:
+// the file gets its own random data key in an encryption header, and
+// every block is sealed with AES-256-GCM, bound to its kind and offset.
+func NewWriter(path string, blockSize int, cfg *encrypt.Config) (*Writer, error) {
 	if blockSize <= 0 {
 		blockSize = 4096
 	}
@@ -69,7 +75,21 @@ func NewWriter(path string, blockSize int) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{f: f, blockSize: blockSize, first: true, minSeq: ^uint64(0)}, nil
+	w := &Writer{f: f, blockSize: blockSize, first: true, minSeq: ^uint64(0)}
+	if cfg != nil {
+		fc, hdr, err := cfg.NewFile(encrypt.ScopeSST)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if _, err := f.Write(hdr); err != nil {
+			f.Close()
+			return nil, err
+		}
+		w.fc = fc
+		w.offset = int64(len(hdr))
+	}
+	return w, nil
 }
 
 // Add appends one entry.
@@ -118,6 +138,9 @@ func (w *Writer) Add(e core.Entry) {
 func (w *Writer) flushBlock(lastEntryStart int, lastKey []byte) {
 	_ = lastEntryStart
 	payload := w.buf
+	if w.fc != nil {
+		payload = w.fc.Seal(payload, encrypt.BlockAAD(encrypt.BlockData, uint64(w.offset)))
+	}
 	out := make([]byte, 0, len(payload)+8)
 	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(payload, crcTable))
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(payload)))
@@ -163,6 +186,9 @@ func (w *Writer) Finish() error {
 		offsets = binary.LittleEndian.AppendUint32(offsets, ie.size)
 	}
 	idx = append(idx, offsets...)
+	if w.fc != nil {
+		idx = w.fc.Seal(idx, encrypt.BlockAAD(encrypt.BlockIndex, uint64(w.offset)))
+	}
 	idxOut := make([]byte, 0, len(idx)+8)
 	idxOut = binary.LittleEndian.AppendUint32(idxOut, crc32.Checksum(idx, crcTable))
 	idxOut = binary.LittleEndian.AppendUint32(idxOut, uint32(len(idx)))
@@ -179,6 +205,9 @@ func (w *Writer) Finish() error {
 	var bloomLen uint64
 	if len(w.hashes) > 0 {
 		bloom := buildBloom(w.hashes)
+		if w.fc != nil {
+			bloom = w.fc.Seal(bloom, encrypt.BlockAAD(encrypt.BlockBloom, uint64(w.offset)))
+		}
 		bout := make([]byte, 0, len(bloom)+8)
 		bout = binary.LittleEndian.AppendUint32(bout, crc32.Checksum(bloom, crcTable))
 		bout = binary.LittleEndian.AppendUint32(bout, uint32(len(bloom)))
@@ -201,6 +230,12 @@ func (w *Writer) Finish() error {
 	foot = binary.LittleEndian.AppendUint64(foot, w.maxSeq)
 	foot = binary.LittleEndian.AppendUint64(foot, bloomOffset)
 	foot = binary.LittleEndian.AppendUint64(foot, bloomLen)
+	var flags uint64
+	if w.fc != nil {
+		flags |= flagEncrypted
+	}
+	foot = binary.LittleEndian.AppendUint64(foot, flags)
+	foot = binary.LittleEndian.AppendUint64(foot, 0) // encryption header offset: always the file's start
 	if _, err := w.f.Write(foot); err != nil {
 		w.f.Close()
 		return err
@@ -321,10 +356,14 @@ type Reader struct {
 	bloomOff     int64
 	bloomLen     uint64
 	firstKey     []byte
+	fc           *encrypt.FileCipher // at-rest decryption; nil = plaintext file
+	lastDecOff   int64               // single-entry decrypted-block cache
+	lastDec      []byte
 }
 
-// Open opens an SST file for reading.
-func Open(path string) (*Reader, error) {
+// Open opens an SST file for reading. cfg decrypts an encrypted file;
+// a nil cfg on an encrypted file is refused (encrypt.ErrEncrypted).
+func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -335,7 +374,7 @@ func Open(path string) (*Reader, error) {
 		return nil, err
 	}
 	size := st.Size()
-	if size < footerSize {
+	if size < 64 {
 		f.Close()
 		return nil, fmt.Errorf("sst: %s too small: %w", path, core.ErrCorrupt)
 	}
@@ -346,21 +385,53 @@ func Open(path string) (*Reader, error) {
 		f.Close()
 		return nil, fmt.Errorf("sst: %s mmap: %w", path, err)
 	}
-	foot := mm[size-footerSize:]
-	for i := 0; i < 8; i++ {
-		if foot[i] != magic[i] {
-			f.Close()
-			return nil, fmt.Errorf("sst: %s bad magic: %w", path, core.ErrCorrupt)
+	var foot []byte
+	var ver uint64
+	// Legacy v1/v2 footer (64 bytes, 7 fields, no flags) is checked
+	// first: its magic sits in the last 64 bytes, which for a v3 file
+	// is the footer's field area and never matches the magic.
+	legacy := size >= 64
+	if legacy {
+		lf := mm[size-64:]
+		for i := 0; i < 8; i++ {
+			if lf[i] != magic[i] {
+				legacy = false
+				break
+			}
 		}
 	}
-	ver := binary.LittleEndian.Uint64(foot[8:16])
-	if ver > version {
-		f.Close()
-		return nil, fmt.Errorf("sst: %s format version %d is newer than this build (%d): %w", path, ver, version, core.ErrFormat)
-	}
-	if ver == 0 {
-		f.Close()
-		return nil, fmt.Errorf("sst: %s bad format version: %w", path, core.ErrCorrupt)
+	if legacy {
+		foot = mm[size-64:]
+		ver = binary.LittleEndian.Uint64(foot[8:16])
+		if ver > uint64(version) {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s format version %d is newer than this build (%d): %w", path, ver, version, core.ErrFormat)
+		}
+		if ver == 0 {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s bad format version: %w", path, core.ErrCorrupt)
+		}
+	} else {
+		if size < footerSize {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s too small: %w", path, core.ErrCorrupt)
+		}
+		foot = mm[size-footerSize:]
+		for i := 0; i < 8; i++ {
+			if foot[i] != magic[i] {
+				f.Close()
+				return nil, fmt.Errorf("sst: %s bad magic: %w", path, core.ErrCorrupt)
+			}
+		}
+		ver = binary.LittleEndian.Uint64(foot[8:16])
+		if ver > uint64(version) {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s format version %d is newer than this build (%d): %w", path, ver, version, core.ErrFormat)
+		}
+		if ver == 0 {
+			f.Close()
+			return nil, fmt.Errorf("sst: %s bad format version: %w", path, core.ErrCorrupt)
+		}
 	}
 	indexOffset := binary.LittleEndian.Uint64(foot[16:24])
 	count := binary.LittleEndian.Uint64(foot[24:32])
@@ -372,7 +443,26 @@ func Open(path string) (*Reader, error) {
 		bloomOff = int64(binary.LittleEndian.Uint64(foot[48:56]))
 		bloomLen = binary.LittleEndian.Uint64(foot[56:64])
 	}
-	indexPayload, err := checksummedFrom(mm, int64(indexOffset))
+	var fc *encrypt.FileCipher
+	if ver >= 3 {
+		flags := binary.LittleEndian.Uint64(foot[64:72])
+		if flags&flagEncrypted != 0 {
+			if cfg == nil {
+				f.Close()
+				return nil, fmt.Errorf("sst: %s: %w", path, encrypt.ErrEncrypted)
+			}
+			hl, herr := encrypt.HeaderLen(mm[:16])
+			if herr != nil {
+				f.Close()
+				return nil, fmt.Errorf("sst: %s: %w", path, herr)
+			}
+			if fc, err = cfg.OpenFile(mm[:hl], encrypt.ScopeSST); err != nil {
+				f.Close()
+				return nil, fmt.Errorf("sst: %s: %w", path, err)
+			}
+		}
+	}
+	indexPayload, err := checksummedFrom(mm, int64(indexOffset), fc, encrypt.BlockIndex)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("sst: %s index: %w", path, err)
@@ -410,12 +500,14 @@ func Open(path string) (*Reader, error) {
 		metas = append(metas, indexEntry{lastKey: k, offset: int64(off), size: sz})
 	}
 	return &Reader{f: f, mm: mm, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq,
-		bloomOff: bloomOff, bloomLen: bloomLen, checked: make(map[int64]bool)}, nil
+		bloomOff: bloomOff, bloomLen: bloomLen, checked: make(map[int64]bool), fc: fc}, nil
 }
 
 // checksummedFrom validates and returns the payload of a crc-prefixed
-// block inside an mmap'd file.
-func checksummedFrom(mm []byte, off int64) ([]byte, error) {
+// block inside an mmap'd file. With a file cipher set, the payload is
+// ciphertext: CRC covers the ciphertext bytes (cheap torn-block check),
+// then the block is decrypted under the AAD bound to its kind+offset.
+func checksummedFrom(mm []byte, off int64, fc *encrypt.FileCipher, kind byte) ([]byte, error) {
 	if off < 0 || off+8 > int64(len(mm)) {
 		return nil, errors.New("sst: block out of range")
 	}
@@ -426,6 +518,13 @@ func checksummedFrom(mm []byte, off int64) ([]byte, error) {
 	payload := mm[off+8 : off+8+int64(length)]
 	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(mm[off:off+4]) {
 		return nil, fmt.Errorf("sst: checksum mismatch: %w", core.ErrCorrupt)
+	}
+	if fc != nil {
+		plain, err := fc.Open(payload, encrypt.BlockAAD(kind, uint64(off)))
+		if err != nil {
+			return nil, fmt.Errorf("sst: block decrypt: %w", err)
+		}
+		return plain, nil
 	}
 	return payload, nil
 }
@@ -439,7 +538,7 @@ func (r *Reader) MayContain(key []byte) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.bloom == nil {
-		p, err := readChecksummed(r.f, r.bloomOff)
+		p, err := readChecksummed(r.f, r.bloomOff, r.fc, encrypt.BlockBloom)
 		if err != nil {
 			r.bloomLen = 0
 			return true
@@ -485,8 +584,9 @@ func (r *Reader) FirstKey() []byte {
 	return e.Key
 }
 
-// readChecksummed reads a crc-prefixed block at off.
-func readChecksummed(f *os.File, off int64) ([]byte, error) {
+// readChecksummed reads a crc-prefixed block at off. With fc set the
+// payload is ciphertext, decrypted under the AAD bound to kind+off.
+func readChecksummed(f *os.File, off int64, fc *encrypt.FileCipher, kind byte) ([]byte, error) {
 	var hdr [8]byte
 	if _, err := f.ReadAt(hdr[:], off); err != nil {
 		return nil, err
@@ -498,6 +598,13 @@ func readChecksummed(f *os.File, off int64) ([]byte, error) {
 	}
 	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(hdr[0:4]) {
 		return nil, fmt.Errorf("sst: checksum mismatch: %w", core.ErrCorrupt)
+	}
+	if fc != nil {
+		plain, err := fc.Open(payload, encrypt.BlockAAD(kind, uint64(off)))
+		if err != nil {
+			return nil, fmt.Errorf("sst: block decrypt: %w", err)
+		}
+		return plain, nil
 	}
 	return payload, nil
 }
@@ -524,19 +631,26 @@ func (r *Reader) FindBlock(key []byte) int {
 	})
 }
 
-// Block loads (and caches) block i's payload.
+// Block loads (and caches) block i's payload. On an encrypted file the
+// block is decrypted per call; a single-entry cache keeps repeated
+// point lookups into one hot block from re-decrypting.
 func (r *Reader) Block(i int) ([]byte, error) {
 	ie := r.index[i]
 	r.mu.Lock()
 	seen := r.checked[ie.offset]
+	if seen && r.fc != nil && r.lastDecOff == ie.offset {
+		b := r.lastDec
+		r.mu.Unlock()
+		return b, nil
+	}
 	r.mu.Unlock()
-	if seen {
+	if seen && r.fc == nil {
 		// Subslice straight into the mmap; crc was verified once.
 		off := ie.offset
 		length := binary.LittleEndian.Uint32(r.mm[off+4 : off+8])
 		return r.mm[off+8 : off+8+int64(length)], nil
 	}
-	b, err := checksummedFrom(r.mm, ie.offset)
+	b, err := checksummedFrom(r.mm, ie.offset, r.fc, encrypt.BlockData)
 	if err != nil {
 		return nil, err
 	}
@@ -545,6 +659,10 @@ func (r *Reader) Block(i int) ([]byte, error) {
 		r.checked = make(map[int64]bool)
 	}
 	r.checked[ie.offset] = true
+	if r.fc != nil {
+		r.lastDecOff = ie.offset
+		r.lastDec = b
+	}
 	r.mu.Unlock()
 	return b, nil
 }

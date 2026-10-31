@@ -19,7 +19,7 @@ func TestVerifyHealthy(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	sts, err := Verify(dir)
+	sts, err := Verify(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestVerifyDetectsCorruptSST(t *testing.T) {
 	if err := os.WriteFile(p, raw, 0644); err != nil {
 		t.Fatal(err)
 	}
-	sts, err := Verify(dir)
+	sts, err := Verify(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestVerifyMissingManifestFile(t *testing.T) {
 			break
 		}
 	}
-	sts, err := Verify(dir)
+	sts, err := Verify(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestVerifyWALTailNote(t *testing.T) {
 	}
 	f.Write([]byte("junk tail"))
 	f.Close()
-	sts, err := Verify(dir)
+	sts, err := Verify(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestManifestFutureVersion(t *testing.T) {
 	if !errors.Is(err, ErrFormat) {
 		t.Fatalf("open: %v (want ErrFormat)", err)
 	}
-	sts, err := Verify(dir)
+	sts, err := Verify(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,13 +212,13 @@ func TestSSTFutureVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// footer is the last 64 bytes: magic[8], then version u64
-	off := len(raw) - 64 + 8
+	// footer is the last 80 bytes: magic[8], then version u64
+	off := len(raw) - 80 + 8
 	raw[off] = 0x63 // version 99, little-endian low byte
 	if err := os.WriteFile(p, raw, 0644); err != nil {
 		t.Fatal(err)
 	}
-	_, err = sst.Open(p)
+	_, err = sst.Open(p, nil)
 	if !errors.Is(err, ErrFormat) {
 		t.Fatalf("sst.Open: %v (want ErrFormat)", err)
 	}

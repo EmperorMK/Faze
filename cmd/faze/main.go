@@ -17,10 +17,12 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"gitlab.com/emperormk01/faze/internal/db"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 )
 
 func main() {
@@ -28,13 +30,19 @@ func main() {
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory (README, Tuning profiles)")
 	jsonOut := flag.Bool("json", false, "emit machine-readable JSON on stdout (get, scan, stats, verify, put, delete)")
+	keyfile := flag.String("keyfile", "", "file holding the encryption key (see README, Encryption at rest); FAZE_MASTER_KEY env is used when this is unset")
 	flag.Parse()
+	encCfg, err := loadEncryptionKey(*keyfile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "faze:", err)
+		os.Exit(2)
+	}
 	args := flag.Args()
 	if len(args) == 0 {
 		usage()
 	}
 	if args[0] == "verify" {
-		sts, err := db.Verify(*dir)
+		sts, err := db.Verify(*dir, encCfg)
 		fatal(err)
 		bad := 0
 		files := make([]map[string]any, 0, len(sts))
@@ -73,7 +81,7 @@ func main() {
 		return
 	}
 
-	opts := db.Options{Dir: *dir, NoSync: *nosync}
+	opts := db.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
 	if *profile != "" {
 		if err := opts.ApplyProfile(db.Profile(*profile)); err != nil {
 			fmt.Fprintln(os.Stderr, "faze:", err)
@@ -155,7 +163,7 @@ func main() {
 		fmt.Printf("backup written to %s in %s\n", args[1], time.Since(start).Round(time.Millisecond))
 	case "restore":
 		need(args, 3)
-		nd, err := db.Restore(args[1], args[2], db.Options{Dir: args[2]})
+		nd, err := db.Restore(args[1], args[2], db.Options{Dir: args[2], Encryption: encCfg})
 		fatal(err)
 		defer nd.Close()
 		fmt.Println("restored; spot check:")
@@ -259,6 +267,38 @@ func fatal(err error) {
 
 var _ = sort.Strings
 
+// loadEncryptionKey resolves the master key from -keyfile or the
+// FAZE_MASTER_KEY environment variable. nil (plaintext mode) is valid.
+// The file may hold raw 32-byte key material or any passphrase; both
+// are normalized through the engine's key derivation.
+func loadEncryptionKey(path string) (*encrypt.Config, error) {
+	var material []byte
+	switch {
+	case path != "":
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("keyfile: %w", err)
+		}
+		if len(b) == 32 {
+			material = b
+		} else {
+			material = []byte(strings.TrimSpace(string(b)))
+		}
+	default:
+		if env := os.Getenv("FAZE_MASTER_KEY"); env != "" {
+			material = []byte(env)
+		}
+	}
+	if material == nil {
+		return nil, nil
+	}
+	cfg, err := encrypt.NewConfig(material)
+	if err != nil {
+		return nil, fmt.Errorf("encryption key: %w", err)
+	}
+	return cfg, nil
+}
+
 func usage() {
 	fmt.Fprint(os.Stderr, `faze - a tiny LSM key/value database
 
@@ -271,6 +311,10 @@ func usage() {
   faze --dir DIR restore BACKUPDIR NEWDIR
   faze --dir DIR bench N
   faze --dir DIR demo
+
+  pass --keyfile FILE (or set FAZE_MASTER_KEY) with any command on an
+  encrypted database; a database opened with encryption enabled writes
+  every file sealed under that key.
 
   add -json to get, scan, stats, put and delete for machine-readable
   output on stdout (agents and scripts); binary keys/values are emitted

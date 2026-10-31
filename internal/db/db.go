@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 	"gitlab.com/emperormk01/faze/internal/memtable"
 	"gitlab.com/emperormk01/faze/internal/sst"
 	"gitlab.com/emperormk01/faze/internal/wal"
@@ -47,6 +48,14 @@ type Options struct {
 	LevelRatio  int   // files per level before it compacts down (default 4)
 	MaxLevel    int   // number of levels; bottom = L(MaxLevel-1) (default 5)
 	SSTMaxSize  int64 // target size for non-L0 SSTs (default 16 MiB)
+	// Encryption enables at-rest encryption: every WAL, SST and the
+	// manifest is sealed with AES-256-GCM under a per-file data key
+	// wrapped by this master key (README, Encryption at rest). The key
+	// never touches disk. Existing plaintext files stay plaintext until
+	// rewritten (new files honor this setting); a database written
+	// encrypted refuses to open without the same key (ErrEncrypted,
+	// ErrWrongKey). nil means plaintext.
+	Encryption *encrypt.Config
 }
 
 func (o *Options) fill() {
@@ -91,6 +100,7 @@ type DB struct {
 	imms     []*memtable.Memtable // rotated, waiting to flush (newest first)
 	levels   [][]string           // file names per level (levels[0] = L0)
 	readers  map[string]*sst.Reader
+	enc      *encrypt.Config // at-rest encryption; nil = plaintext
 	readerMu sync.RWMutex
 	lockFile *os.File // flock on the data dir: one writer process at a time
 	manifest *manifest
@@ -117,7 +127,7 @@ func Open(opts Options) (*DB, error) {
 	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
 		return nil, err
 	}
-	m, err := readManifest(opts.Dir)
+	m, err := readManifest(opts.Dir, opts.Encryption)
 	if err != nil {
 		return nil, fmt.Errorf("faze: manifest: %w", err)
 	}
@@ -128,6 +138,7 @@ func Open(opts Options) (*DB, error) {
 	}
 	d := &DB{
 		opts:        opts,
+		enc:         opts.Encryption,
 		manifest:    m,
 		levels:      m.Levels,
 		readers:     make(map[string]*sst.Reader),
@@ -161,7 +172,7 @@ func Open(opts Options) (*DB, error) {
 
 	// Recovery: replay the WAL into a fresh memtable.
 	walPath := wal.SegmentPath(opts.Dir)
-	recs, good, err := wal.Replay(walPath)
+	recs, good, err := wal.Replay(walPath, opts.Encryption)
 	if err != nil {
 		return nil, fmt.Errorf("faze: wal replay: %w", err)
 	}
@@ -181,7 +192,7 @@ func Open(opts Options) (*DB, error) {
 		}
 	}
 	d.logf("recovery: wal corrupt tail truncated to %d bytes", good)
-	w, err := wal.Open(walPath, !opts.NoSync)
+	w, err := wal.Open(walPath, !opts.NoSync, opts.Encryption)
 	if opts.GroupCommitDelay > 0 {
 		w.SetGroupCommitDelay(opts.GroupCommitDelay)
 	}
@@ -361,7 +372,7 @@ func (d *DB) reader(name string) (*sst.Reader, error) {
 	if ok {
 		return r, nil
 	}
-	r, err := sst.Open(filepath.Join(d.opts.Dir, name))
+	r, err := sst.Open(filepath.Join(d.opts.Dir, name), d.enc)
 	if err != nil {
 		return nil, err
 	}

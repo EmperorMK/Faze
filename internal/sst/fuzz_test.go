@@ -11,7 +11,7 @@ import (
 // seedSST writes one valid table so the fuzzer starts from real format bytes.
 func seedSST(f *testing.F) []byte {
 	path := filepath.Join(f.TempDir(), "seed.sst")
-	w, err := NewWriter(path, 4096)
+	w, err := NewWriter(path, 4096, nil)
 	if err != nil {
 		f.Fatalf("new writer: %v", err)
 	}
@@ -45,7 +45,7 @@ func FuzzOpen(f *testing.F) {
 		if err := os.WriteFile(path, data, 0644); err != nil {
 			t.Skip()
 		}
-		r, err := Open(path)
+		r, err := Open(path, nil)
 		if err != nil {
 			return
 		}

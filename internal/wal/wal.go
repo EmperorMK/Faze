@@ -23,6 +23,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -64,11 +66,27 @@ type WAL struct {
 	wake    chan struct{}   // droppable "there is work" signal for the syncer
 	stop    chan struct{}
 	wg      sync.WaitGroup
-	werr    error // sticky write/sync error, surfaced by Sync/Close
+	werr    error               // sticky write/sync error, surfaced by Sync/Close
+	enc     *encrypt.FileCipher // at-rest encryption; nil = plaintext file
+	hdr     []byte              // this file's encrypted header (rewritten after truncate)
+	encbuf  []byte              // scratch: plaintext record payload before sealing
 }
 
-// Open opens (creating if needed) the WAL at path.
-func Open(path string, sync bool) (*WAL, error) {
+// Encrypted reports whether this WAL file encrypts its records at rest.
+func (w *WAL) Encrypted() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.enc != nil
+}
+
+// Open opens (creating if needed) the WAL at path. cfg enables at-rest
+// encryption: a fresh file is created encrypted, and an existing
+// encrypted file requires the key it was sealed under (wrong key or no
+// key is refused with encrypt.ErrWrongKey / encrypt.ErrEncrypted). A
+// file's mode is fixed at creation and kept on reopen, so opening a
+// plaintext WAL with a key set continues in plaintext until the file is
+// truncated (new files honor cfg).
+func Open(path string, sync bool, cfg *encrypt.Config) (*WAL, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
@@ -78,7 +96,43 @@ func Open(path string, sync bool) (*WAL, error) {
 		f.Close()
 		return nil, err
 	}
-	w := &WAL{f: f, path: path, size: st.Size(), sync: sync}
+	size := st.Size()
+	var enc *encrypt.FileCipher
+	var hdr []byte
+	if size > 0 {
+		prefix := make([]byte, 16)
+		if _, err := f.ReadAt(prefix, 0); err != nil {
+			f.Close()
+			return nil, err
+		}
+		if encrypt.IsEncrypted(prefix) {
+			if cfg == nil {
+				f.Close()
+				return nil, fmt.Errorf("wal %s: %w", path, encrypt.ErrEncrypted)
+			}
+			enc, hdr, err = openExisting(f, cfg)
+			if err != nil {
+				f.Close()
+				return nil, err
+			}
+		}
+	} else if cfg != nil {
+		enc, hdr, err = cfg.NewFile(encrypt.ScopeWAL)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if _, err := f.Write(hdr); err != nil {
+			f.Close()
+			return nil, err
+		}
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return nil, err
+		}
+		size = int64(len(hdr))
+	}
+	w := &WAL{f: f, path: path, size: size, sync: sync, enc: enc, hdr: hdr}
 	w.maxBuf = 32 << 20 // pending unwritten bytes cap: bounded memory under write pressure
 	w.q = make(chan chan error, 1024)
 	w.wake = make(chan struct{}, 1)
@@ -86,6 +140,28 @@ func Open(path string, sync bool) (*WAL, error) {
 	w.wg.Add(1)
 	go w.syncLoop()
 	return w, nil
+}
+
+// openExisting parses the encrypted header at the start of an existing
+// WAL file and unwraps its data key.
+func openExisting(f *os.File, cfg *encrypt.Config) (*encrypt.FileCipher, []byte, error) {
+	prefix := make([]byte, 16)
+	if _, err := f.ReadAt(prefix, 0); err != nil {
+		return nil, nil, err
+	}
+	hl, err := encrypt.HeaderLen(prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	hdr := make([]byte, hl)
+	if _, err := f.ReadAt(hdr, 0); err != nil {
+		return nil, nil, err
+	}
+	fc, err := cfg.OpenFile(hdr, encrypt.ScopeWAL)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fc, hdr, nil
 }
 
 // syncLoop is the write queue worker: it batches every byte queued when
@@ -266,6 +342,9 @@ func (w *WAL) appendLocked(rec Record) error {
 	if len(rec.Entries) == 0 {
 		return nil
 	}
+	if w.enc != nil {
+		return w.appendEncryptedLocked(rec)
+	}
 	// Encode straight into the write buffer; the queue worker batches
 	// everything queued into one write() syscall.
 	start := len(w.buf)
@@ -284,6 +363,33 @@ func (w *WAL) appendLocked(rec Record) error {
 	binary.LittleEndian.PutUint32(w.buf[start:start+4], crc)
 	binary.LittleEndian.PutUint32(w.buf[start+4:start+8], uint32(len(payload)))
 	w.size += int64(len(w.buf) - start) // logical size; bytes hit disk via the queue
+	return nil
+}
+
+// appendEncryptedLocked encodes the record's plaintext payload into a
+// scratch buffer, seals it (AAD bound to the record's file offset), and
+// frames it with the same [crc][length] header the plaintext path uses,
+// now covering the ciphertext. CRC gives the fast torn-tail check; the
+// AEAD tag gives authenticity.
+func (w *WAL) appendEncryptedLocked(rec Record) error {
+	w.encbuf = w.encbuf[:0]
+	w.encbuf = binary.LittleEndian.AppendUint64(w.encbuf, rec.Seq)
+	w.encbuf = binary.LittleEndian.AppendUint32(w.encbuf, uint32(len(rec.Entries)))
+	for _, e := range rec.Entries {
+		w.encbuf = append(w.encbuf, e.Kind)
+		w.encbuf = binary.LittleEndian.AppendUint32(w.encbuf, uint32(len(e.Key)))
+		w.encbuf = append(w.encbuf, e.Key...)
+		w.encbuf = binary.LittleEndian.AppendUint32(w.encbuf, uint32(len(e.Value)))
+		w.encbuf = append(w.encbuf, e.Value...)
+	}
+	off := uint64(w.size)
+	blob := w.enc.Seal(w.encbuf, encrypt.RecordAAD(off))
+	start := len(w.buf)
+	w.buf = append(w.buf, 0, 0, 0, 0, 0, 0, 0, 0)
+	w.buf = append(w.buf, blob...)
+	binary.LittleEndian.PutUint32(w.buf[start:start+4], crc32.Checksum(blob, crcTable))
+	binary.LittleEndian.PutUint32(w.buf[start+4:start+8], uint32(len(blob)))
+	w.size += int64(len(w.buf) - start)
 	return nil
 }
 
@@ -335,6 +441,14 @@ func (w *WAL) TruncateEmpty() error {
 	if err := w.f.Truncate(0); err != nil {
 		return err
 	}
+	if w.enc != nil {
+		if _, err := w.f.Write(w.hdr); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.size = int64(len(w.hdr))
+		w.mu.Unlock()
+	}
 	if _, err := w.f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -360,7 +474,11 @@ func (w *WAL) Close() error {
 // Replay reads every valid record from the log. If the tail is torn or
 // corrupt, it reports recovered entries plus the byte offset of the last
 // good record so the caller can truncate.
-func Replay(path string) (recs []Record, goodSize int64, err error) {
+// Replay reads every valid record from the log. cfg decrypts an
+// encrypted WAL; a nil cfg on an encrypted file is refused. Wrong-key
+// and no-key failures are reported as errors; a corrupt or torn record
+// inside an otherwise readable file follows the truncation policy below.
+func Replay(path string, cfg *encrypt.Config) (recs []Record, goodSize int64, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -370,6 +488,32 @@ func Replay(path string) (recs []Record, goodSize int64, err error) {
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 1<<16)
+	var fc *encrypt.FileCipher
+	var off int64
+	if st, serr := f.Stat(); serr == nil && st.Size() >= 16 {
+		prefix := make([]byte, 16)
+		if _, rerr := f.ReadAt(prefix, 0); rerr == nil && encrypt.IsEncrypted(prefix) {
+			if cfg == nil {
+				return nil, 0, fmt.Errorf("wal %s: %w", path, encrypt.ErrEncrypted)
+			}
+			hl, herr := encrypt.HeaderLen(prefix)
+			if herr != nil {
+				return nil, 0, herr
+			}
+			hdr := make([]byte, hl)
+			if _, rerr := f.ReadAt(hdr, 0); rerr != nil {
+				return nil, 0, rerr
+			}
+			if fc, err = cfg.OpenFile(hdr, encrypt.ScopeWAL); err != nil {
+				return nil, 0, fmt.Errorf("wal %s: %w", path, err)
+			}
+			off = int64(hl)
+			goodSize = off
+			if _, derr := r.Discard(int(off)); derr != nil {
+				return nil, 0, derr
+			}
+		}
+	}
 	for {
 		var hdr [headerSize]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -390,6 +534,19 @@ func Replay(path string) (recs []Record, goodSize int64, err error) {
 		if got := crc32.Checksum(payload, crcTable); got != want {
 			return recs, goodSize, nil // corrupt tail
 		}
+		if fc != nil {
+			plain, derr := fc.Open(payload, encrypt.RecordAAD(uint64(off)))
+			if derr != nil {
+				// An authenticated-failure before any record decoded
+				// means the key is wrong (or the file mangled at its
+				// head): surface it instead of silently truncating.
+				if len(recs) == 0 {
+					return recs, goodSize, fmt.Errorf("wal %s: first record: %w", path, derr)
+				}
+				return recs, goodSize, nil // corrupt tail
+			}
+			payload = plain
+		}
 		rec, err := decodeRecord(payload)
 		if err != nil {
 			// Corruption policy: stop replay at the first record that
@@ -400,6 +557,7 @@ func Replay(path string) (recs []Record, goodSize int64, err error) {
 			return recs, goodSize, nil
 		}
 		recs = append(recs, rec)
+		off += int64(headerSize) + int64(length)
 		goodSize += int64(headerSize) + int64(length)
 	}
 }

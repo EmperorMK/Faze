@@ -6,7 +6,7 @@ A lightweight LSM key/value storage engine written from scratch in Go. Built to 
 
 - **Write-ahead log with a group-commit write queue.** Commits encode into a shared buffer; a batching worker writes them together and issues one `fdatasync` for the whole batch. Concurrent durable writers arriving inside a configurable window share a single fsync instead of paying for one each.
 - **Memtable + tiered SSTables.** Memtable flushes to level-0 SST files; compaction merges overlapping runs level by level and never drops a live key.
-- **Bloom filters on every SST** (v2 format). Point reads skip files that cannot hold the key before opening them.
+- **Bloom filters on every SST** (v3 format). Point reads skip files that cannot hold the key before opening them.
 - **Fast read path.** SST blocks are read through `mmap` (zero copy) and entry decoding reuses pooled buffers instead of allocating per key. L0 lookups no longer sort files per get; deeper levels use range and bloom skips.
 - **Crash recovery with a defined corruption policy.** The WAL is checksummed (CRC32) and replayed as a clean prefix; an unreadable tail (torn write or garbage) is truncated away on open and the recovery is logged. A corrupt table never lies: reads that touch it fail loudly with `ErrCorrupt` instead of reporting a miss.
 - **Error taxonomy.** Sentinel errors (`ErrNotFound`, `ErrConflict`, `ErrClosed`, `ErrLocked`, `ErrCorrupt`) wrap through every layer, so callers branch with `errors.Is`.
@@ -15,6 +15,7 @@ A lightweight LSM key/value storage engine written from scratch in Go. Built to 
 - **Transactions.** Multi-key read/write transactions with write-write conflict detection; conflicting commits are rejected instead of applied.
 - **Snapshots and backup/restore.** Consistent point-in-time reads; single-file backup and restore.
 - **File locking.** One process at a time holds the data directory.
+- **At-rest encryption.** Every file the engine writes (WAL, SSTables, manifest) is sealed with AES-256-GCM under a per-file random data key wrapped by your master key. The key never touches disk; a database opened without it is refused loudly. Costs ~6µs of CPU per write; reads are unchanged (see "Encryption at rest").
 - **Query layer.** Declare a typed schema; compile predicates into a plan that runs as engine primitives. Full-key lookups run at raw `Get` speed, range predicates become bounded scans over the LSM's sorted order (which is itself the index), and residual filters apply in Go with no reflection.
 
 ## Quick start
@@ -208,6 +209,80 @@ mixed workloads with no dominant axis.
 Read-heavy / write-heavy / low-memory: pick the one that names your
 workload and benchmark from there. The knobs behind them are all settable
 directly when a workload sits between presets.
+
+## Encryption at rest
+
+Faze ships at-rest encryption as an engine feature, not a wrapper: every
+file it writes (the WAL, every SSTable, the manifest) is sealed with
+AES-256-GCM under a random per-file data key, and that data key is
+wrapped with your master key in the file's header (an envelope, the same
+shape cloud KMS systems use). The master key never touches disk: it
+exists in process memory for the lifetime of the open database and is
+supplied at open time.
+
+```go
+cfg, err := encrypt.NewConfig([]byte("your passphrase or 32 raw bytes"))
+if err != nil { ... }
+d, err := db.Open(db.Options{Dir: "/data/faze", Encryption: cfg})
+```
+
+On the CLI and MCP server: `faze -dir /data/faze -keyfile /etc/faze/key
+...` or set `FAZE_MASTER_KEY` (same for `faze-mcp --keyfile`). The
+keyfile may hold raw 32-byte key material or any passphrase; both are
+normalized through the engine's key derivation. An empty key file or a
+missing `-keyfile` on an encrypted database is an error, never a silent
+plaintext open.
+
+**What it protects against:** anyone who obtains the data directory —
+a stolen disk, a leaked backup, a filesystem snapshot, a mounted copy.
+Every byte on disk is ciphertext; the randomized model and corruption
+tests confirm no plaintext reaches any file.
+
+**What it does not protect against:** an attacker who has the key, the
+running process's memory, or your application's own behavior. Faze
+encrypts at rest, not in transit (networking is yours) and not in
+memory (pages live plaintext in RAM while the process runs). Keep the
+key in a secret manager or a 0600 file; a key in an environment
+variable is readable by anything that can read your process
+environment.
+
+**Behavior, all tested in `internal/db/encrypt_test.go`:**
+
+- A database opened without a key is refused with `ErrEncrypted`; the
+  wrong key is refused with `ErrWrongKey`. Both branch with `errors.Is`
+  like the rest of the taxonomy.
+- Plaintext files are never touched: opening a plaintext database with
+  a key works, keeps the old files plaintext, and seals every file
+  written from then on. There is no forced migration and no surprise
+  rewrite.
+- Crash recovery replays and decrypts the WAL the same way it replays
+  plaintext: a clean prefix, an unreadable tail truncated.
+- Backups carry their source's encryption; restore requires the same
+  key. `db.Verify` and `faze verify` check an encrypted directory with
+  the key and flag it under the wrong one.
+- Authentication is position-bound: each record and block is sealed
+  with its file scope, kind and offset as additional data, so
+  ciphertext cannot be rearranged between files or positions without
+  failing authentication loudly.
+
+**Cost** (same box as the tables above, 128-byte values):
+
+| workload | plain | sealed |
+|---|---|---|
+| durable put | 1.80 ms/op | 1.93 ms/op (+7%) |
+| async put (seal cost only) | 7.6 µs/op | 13.9 µs/op (+6 µs) |
+| point get | 1.45 µs/op | 1.37 µs/op (within noise) |
+| 10k-key scan | 6.69 ms | 6.59 ms (within noise) |
+
+The seal tax is one AES-GCM operation per record or block (hardware
+AES-NI); against the ~2ms fdatasync floor of a durable write it is a
+rounding error, and the read path decrypts only the one block a lookup
+touches.
+
+**Key rotation** is not yet built in. The honest path today is a new
+directory opened with the new key and rows streamed over (`Scan` +
+`Put`), or an offline copy. Nothing about the format prevents adding an
+in-place re-encrypt later.
 
 ## Design
 

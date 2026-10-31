@@ -1,13 +1,17 @@
 package sst
 
-import "fmt"
+import (
+	"fmt"
+
+	"gitlab.com/emperormk01/faze/internal/encrypt"
+)
 
 // VerifyFile checks one table end to end: footer, index, every data
 // block's CRC, and the bloom filter when present. It returns the first
 // integrity failure (with the block number) or nil when the file is
 // sound. Read-only; run it on a quiescent database.
-func VerifyFile(path string) error {
-	r, err := Open(path)
+func VerifyFile(path string, cfg *encrypt.Config) error {
+	r, err := Open(path, cfg)
 	if err != nil {
 		return err
 	}
@@ -19,7 +23,7 @@ func VerifyFile(path string) error {
 		}
 	}
 	if r.bloomLen > 0 {
-		if _, err := checksummedFrom(r.mm, r.bloomOff); err != nil {
+		if _, err := checksummedFrom(r.mm, r.bloomOff, r.fc, encrypt.BlockBloom); err != nil {
 			return fmt.Errorf("sst: %s bloom: %w", path, err)
 		}
 	}

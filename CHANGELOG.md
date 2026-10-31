@@ -1,6 +1,18 @@
 # Changelog
 
 ## Unreleased
+- Added at-rest encryption as an engine feature: `Options.Encryption`
+  (or `-keyfile` / `FAZE_MASTER_KEY` on the CLI and MCP server) seals
+  every WAL record, SST block and the manifest with AES-256-GCM under a
+  per-file data key wrapped by the user's master key. The key never
+  touches disk; opening without it returns ErrEncrypted, with the wrong
+  key ErrWrongKey. Plaintext databases stay readable when opened with a
+  key (old files untouched, new files sealed), crash recovery and verify
+  work under a key, and backups carry their source's encryption.
+  SST format is now v3 (footer gains flags and header-offset fields;
+  v1/v2 files still read). Measured cost: ~6µs CPU per write, reads
+  within noise against the ~2ms durable-put floor. Documented in README
+  ("Encryption at rest") and ARCHITECTURE.md.
 - Renamed the project: flint is now Faze. Go module path is
   gitlab.com/emperormk01/faze (breaking for import paths), binaries are
   faze and faze-mcp, and the default data directory is faze-data.

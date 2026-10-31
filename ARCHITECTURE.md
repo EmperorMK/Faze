@@ -74,7 +74,34 @@ Sentinel errors wrap through every layer; branch with errors.Is:
 
 - MANIFEST lists live files per level; format versioning gates forward
   compatibility.
-- SST v2: blocked, indexed, CRC per block, bloom filter per file.
+- SST v3: blocked, indexed, CRC per block, bloom filter per file,
+  optional per-file encryption (footer flags + encrypt-header offset).
+  v1/v2 files still read.
+
+## Encryption at rest
+
+A decision, tested by internal/db/encrypt_test.go and internal/encrypt:
+
+- The engine seals every file it writes (WAL, SST, manifest) with
+  AES-256-GCM under a random per-file data key; the data key is wrapped
+  by the master key in the file's header (magic FZENCRT, format version,
+  keyID, wrapped key). The master key exists only in process memory
+  (Options.Encryption; CLI -keyfile / FAZE_MASTER_KEY).
+- Each sealed unit binds its identity into the AEAD's additional data:
+  record offset in the WAL, block kind and offset in the SST, scope tag
+  per file kind. Ciphertext moved between files or positions fails
+  authentication; a wrong key fails as ErrWrongKey, a missing key as
+  ErrEncrypted.
+- Sealing sits on the write path below the framing CRCs: the WAL keeps
+  its [crc][len] record layout over the ciphertext, SSTs keep per-block
+  CRCs over ciphertext, so existing integrity checks still run and the
+  corruption policy (clean prefix, loud ErrCorrupt) is unchanged.
+- Plaintext is never rewritten behind your back: legacy/plaintext files
+  open fine under a key and stay plaintext until a flush, compaction or
+  manifest write replaces them; a database written encrypted refuses to
+  open without the key.
+- Backups copy bytes and therefore carry their source's encryption; the
+  backup manifest is sealed with the same key.
 
 ## Query layer
 
