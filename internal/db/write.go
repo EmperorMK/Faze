@@ -14,7 +14,8 @@ import (
 )
 
 // commit applies an already-validated batch: WAL, memtable, visibility.
-// commitMu must be held.
+// Called without commitMu: concurrent commits reach it together, which
+// is what lets the WAL's write queue batch their fsyncs.
 func (d *DB) commit(entries []core.Entry, seq uint64) error {
 	rec := wal.Record{Seq: seq}
 	for _, e := range entries {
@@ -36,7 +37,18 @@ func (d *DB) commit(entries []core.Entry, seq uint64) error {
 		rotated = true
 	}
 	d.mu.Unlock()
-	d.visibleSeq.Store(seq)
+	// Publication is monotonic: with commits running concurrently a
+	// later seq can finish before an earlier one, so the visible seq
+	// only ever moves forward.
+	for {
+		cur := d.visibleSeq.Load()
+		if seq <= cur {
+			break
+		}
+		if d.visibleSeq.CompareAndSwap(cur, seq) {
+			break
+		}
+	}
 	if rotated {
 		// Flush outside the write lock (this stalls writes briefly).
 		d.flushOldest()

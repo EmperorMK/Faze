@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- Fixed parallel durable writes: `Txn.Commit` held the commit mutex across
+  the fsync wait, so concurrent writers serialized and each paid its own
+  fdatasync; the WAL's group-commit queue never saw two writers at once.
+  The commit lock now covers only conflict validation, sequence
+  assignment and the conflict claim, and the visible sequence is
+  monotonic (commits may complete out of order). 16k durable puts across
+  8 writers went from ~35s to ~10s on the bench box, ahead of pebble's
+  11.4s on the same run. The optional group-commit window is now a
+  pessimization and stays off by default.
 - Added at-rest encryption as an engine feature: `Options.Encryption`
   (or `-keyfile` / `-keyenv NAME` with a `FAZE_MASTER_KEY` default on
   the CLI and MCP server) seals

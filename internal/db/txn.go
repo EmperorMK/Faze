@@ -189,17 +189,23 @@ func (t *Txn) Commit() error {
 	}
 	t.mu.Unlock()
 
+	// Commit critical section: validation, sequence assignment and the
+	// conflicts-map claim, and nothing else. Everything after must run
+	// outside this lock, or concurrent writers line up behind each
+	// other's fsync and the WAL's group commit never sees two writers
+	// at once.
 	t.db.commitMu.Lock()
-	defer t.db.commitMu.Unlock()
 	// First-committer-wins validation: any key this txn read or wrote
 	// that was committed by someone else after readSeq is a conflict.
 	for _, k := range keys {
 		if s, ok := t.db.conflicts[k]; ok && s > t.readSeq {
+			t.db.commitMu.Unlock()
 			return ErrConflict
 		}
 	}
 	for _, k := range readSet {
 		if s, ok := t.db.conflicts[k]; ok && s > t.readSeq {
+			t.db.commitMu.Unlock()
 			return ErrConflict
 		}
 	}
@@ -207,13 +213,29 @@ func (t *Txn) Commit() error {
 	for i := range entries {
 		entries[i].Seq = seq
 	}
-	if err := t.db.commit(entries, seq); err != nil {
-		return err
-	}
+	// Claim the keys at this seq inside the critical section: a later
+	// writer validating against the same keys must see this commit.
+	// The claim is dropped below if the write itself fails, so a
+	// failed commit never wedges the key.
 	for _, e := range entries {
 		t.db.conflicts[string(e.Key)] = seq
 	}
 	t.db.pruneConflicts()
+	t.db.commitMu.Unlock()
+
+	// Apply outside the commit lock. d.commit waits for WAL durability,
+	// and concurrent writers waiting together is exactly the group
+	// commit the WAL's write queue exists to batch.
+	if err := t.db.commit(entries, seq); err != nil {
+		t.db.commitMu.Lock()
+		for _, e := range entries {
+			if t.db.conflicts[string(e.Key)] == seq {
+				delete(t.db.conflicts, string(e.Key))
+			}
+		}
+		t.db.commitMu.Unlock()
+		return err
+	}
 	t.mu.Lock()
 	t.done = true
 	t.mu.Unlock()
