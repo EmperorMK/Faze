@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Fixed: `-keyenv ""` now disables the env key fallback in `faze` and `faze-mcp` as documented (it previously fell back to `FAZE_MASTER_KEY`). The flag default is now `FAZE_MASTER_KEY` itself.
+
 - Fixed parallel durable writes: `Txn.Commit` held the commit mutex across
   the fsync wait, so concurrent writers serialized and each paid its own
   fdatasync; the WAL's group-commit queue never saw two writers at once.

@@ -48,7 +48,7 @@ func main() {
 	nosync := flag.Bool("nosync", false, "skip the per-commit fdatasync (faster, a crash can lose recent commits)")
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory")
 	keyfile := flag.String("keyfile", "", "file holding the encryption key")
-	keyenv := flag.String("keyenv", "", "name of the env var holding the encryption key (default FAZE_MASTER_KEY)")
+	keyenv := flag.String("keyenv", "FAZE_MASTER_KEY", "name of the env var holding the encryption key; pass an empty value to disable the env fallback (keys only come from the keyfile)")
 	flag.Parse()
 	var err error
 	encCfg, err = loadEncryptionKey(*keyfile, *keyenv)
@@ -571,9 +571,6 @@ func loadEncryptionKey(path, envName string) (*encrypt.Config, error) {
 			material = []byte(strings.TrimSpace(string(b)))
 		}
 	default:
-		if envName == "" {
-			envName = "FAZE_MASTER_KEY"
-		}
 		if env := os.Getenv(envName); env != "" {
 			material = []byte(env)
 		}

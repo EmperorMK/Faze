@@ -31,7 +31,7 @@ func main() {
 	profile := flag.String("profile", "", "tuning preset: balanced, hot-reads, bulk-ingest, low-memory (README, Tuning profiles)")
 	jsonOut := flag.Bool("json", false, "emit machine-readable JSON on stdout (get, scan, stats, verify, put, delete)")
 	keyfile := flag.String("keyfile", "", "file holding the encryption key (see README, Encryption at rest)")
-	keyenv := flag.String("keyenv", "", "name of the env var holding the encryption key (default FAZE_MASTER_KEY)")
+	keyenv := flag.String("keyenv", "FAZE_MASTER_KEY", "name of the env var holding the encryption key; pass an empty value to disable the env fallback (keys only come from the keyfile)")
 	flag.Parse()
 	encCfg, err := loadEncryptionKey(*keyfile, *keyenv)
 	if err != nil {
@@ -270,7 +270,7 @@ var _ = sort.Strings
 
 // loadEncryptionKey resolves the master key from -keyfile or an
 // environment variable. The env source is customizable: -keyenv names
-// the variable (default FAZE_MASTER_KEY); pass -keyenv "" to disable
+// the variable (flag default FAZE_MASTER_KEY); pass -keyenv "" to disable
 // the env fallback so keys only ever come from the keyfile. nil
 // (plaintext mode) is valid. The file may hold raw 32-byte key
 // material or any passphrase; both are normalized through the engine's
@@ -289,9 +289,6 @@ func loadEncryptionKey(path, envName string) (*encrypt.Config, error) {
 			material = []byte(strings.TrimSpace(string(b)))
 		}
 	default:
-		if envName == "" {
-			envName = "FAZE_MASTER_KEY"
-		}
 		if env := os.Getenv(envName); env != "" {
 			material = []byte(env)
 		}
