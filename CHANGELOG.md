@@ -33,6 +33,13 @@
   Profiles never change durability flags. Documented in README with the
   knob table and when each profile applies. `-profile` on the CLI and
   `--profile` on the MCP server select one at startup.
+- Added `cmd/faze-server` + `internal/resp`: the engine over TCP, speaking
+  the RESP2 wire protocol implemented from the public spec (pure Go stdlib,
+  zero dependencies, no redis code). Any language with a redis client can use
+  faze as a networked key/value store. Commands: SET GET DEL EXISTS TYPE
+  STRLEN MSET MGET SETNX DBSIZE SCAN KEYS PING ECHO HELLO INFO STATS AUTH.
+  Binary-safe values, redis-cursor SCAN, optional auth, encryption and tuning
+  profiles supported at startup.
 - Added `cmd/faze-mcp`: an MCP (Model Context Protocol) server over
   stdio, zero dependencies, exposing put/get/delete/scan/stats/verify
   plus schema-typed insert and query to agents. Byte arguments accept

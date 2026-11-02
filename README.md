@@ -141,6 +141,48 @@ faze is built to be operated by tools, not only by humans:
   verify, 2 usage error.
 - `llms.txt` and `ARCHITECTURE.md` describe the whole behavior surface
   for an agent that has never seen the code.
+- `faze-server --dir DIR` serves the same engine over TCP, speaking the
+  RESP2 wire protocol (the format redis clients speak) implemented from
+  the public spec: no redis code, no dependencies. Any language with a
+  redis client can use faze as a networked key/value store, and
+  `redis-cli` works as a debugging console.
+
+## TCP server (RESP2 wire protocol)
+
+`cmd/faze-server` runs faze as a networked key/value server. It speaks
+the RESP2 wire protocol, implemented from the public spec with only the
+Go standard library: no redis software or dependency is involved. Any
+client library that speaks that format (python-redis, node-redis, go-redis,
+rust-redis, ...) connects to faze with zero custom code.
+
+```
+go build -o faze-server ./cmd/faze-server
+./faze-server --dir /tmp/mydata --addr 127.0.0.1:6380
+# redis-cli -p 6380   works as a debugging console
+```
+
+Flags:
+
+- `--dir DIR` data directory (required; the engine holds its file lock, so one server per directory)
+- `--addr ADDR` listen address, default `127.0.0.1:6380`
+- `-nosync` trade durability for write speed (same meaning as the library option)
+- `-profile NAME` tuning profile (`balanced`, `hot-reads`, `bulk-ingest`, `low-memory`)
+- `--keyfile FILE` or `FAZE_MASTER_KEY=hex` encrypt every file at rest (AES-256-GCM, same format as the CLI)
+- `-auth PASSWORD` require `AUTH PASSWORD` before other commands (sent in plaintext; run behind a private network or tunnel)
+
+Commands: `SET GET DEL EXISTS TYPE STRLEN MSET MGET SETNX DBSIZE SCAN KEYS
+PING ECHO HELLO INFO STATS AUTH`. All byte values are binary-safe: keys and
+values may contain any bytes including CRLF and NUL (note redis conventions:
+`GETRANGE`-style substring commands are not exposed; use `SCAN` with the same
+cursor/glob/count semantics as redis for paging).
+
+`SCAN` follows the RESP cursor contract: cursor `0` starts a scan, the server
+returns `["<cursor>", [keys...]]`, and iteration continues until the cursor
+comes back `0`. `KEYS pattern` is a snapshot; prefer `SCAN` on live databases.
+
+Testing: `internal/resp` (wire parser, 15 tests) and `cmd/faze-server`
+(30+ tests including concurrent connections, pipelining, inline commands,
+auth, encryption, and a subprocess end-to-end run of the real binary).
 
 ## Tuning profiles
 
