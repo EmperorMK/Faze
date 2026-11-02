@@ -59,7 +59,7 @@ type WAL struct {
 	sync    bool            // durability: every append waits for write+fdatasync
 	buf     []byte          // pending, not-yet-written bytes
 	spare   []byte          // the buffer a finished cycle handed back, reused next cycle
-	flushAt int64           // buffered mode: signal the worker once buf grows this large (0 = signal every append)
+	flushAt int64           // async mode: signal the worker once buf grows this large (0 = signal every append; set by SetFlushThreshold, default 1 MiB at open)
 	maxBuf  int             // backpressure cap on pending unwritten bytes; a writer that hits it drains the queue itself
 	gcDelay time.Duration   // group-commit window: when writers are already waiting, hold the fdatasync this long to let more pile in
 	q       chan chan error // durability requests, drained one batch at a time
@@ -134,6 +134,13 @@ func Open(path string, sync bool, cfg *encrypt.Config) (*WAL, error) {
 	}
 	w := &WAL{f: f, path: path, size: size, sync: sync, enc: enc, hdr: hdr}
 	w.maxBuf = 32 << 20 // pending unwritten bytes cap: bounded memory under write pressure
+	if !sync {
+		// Async mode coalesces flushes: the worker is woken by buffer
+		// size, not per append, and the syncLoop's 50ms tick covers the
+		// tail. A per-append wake makes the worker write tiny chunks and
+		// dominated the async put profile with file syscalls.
+		w.flushAt = 1 << 20
+	}
 	w.q = make(chan chan error, 1024)
 	w.wake = make(chan struct{}, 1)
 	w.stop = make(chan struct{})

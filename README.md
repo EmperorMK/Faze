@@ -77,18 +77,18 @@ Same box, same workload, no engine tuning, one representative run each (values a
 
 | workload | faze | bbolt | pebble |
 |---|---|---|---|
-| 100k async puts | 637ms | 12.1s | 277ms |
-| 100k point gets | 411ms | 459ms | 1.91s |
-| 100k-entry full scan | 199ms | 10ms | 127ms |
-| 4k durable puts | 9.4s | 22.1s | 9.5s |
-| 16k durable puts, 8 writers | 10.4s | 89.1s | 11.4s |
+| 100k async puts | 349ms | 14.6s | 402ms |
+| 100k point gets | 351ms | 419ms | 2.42s |
+| 100k-entry full scan | 115ms | 7.2ms | 108ms |
+| 4k durable puts | 8.2s | 19.4s | 8.8s |
+| 16k durable puts, 8 writers | 7.9s | 77.1s | 8.3s |
 
 Reading it honestly:
 
 - durable write speed on this box is the fsync floor, not code: all three engines land in the same band single-threaded. Parallel durable writes are where the engines separate: faze's commit path holds its write lock only for the conflict check and hands concurrent commits to the WAL's group-commit queue, so eight writers share one fdatasync and land ahead of pebble; bbolt serializes all writers and trails everything.
 - faze wins point reads outright.
 - the full-scan number favors bbolt, which walks a cursor without building a result; faze's Scan materializes the whole range as a slice, so part of its 142ms is allocation.
-- faze's async write path is about 13x faster than bbolt's and in the same band as pebble's. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
+- faze's async write path is about 40x faster than bbolt's and now ahead of pebble's. Two things bought that: the WAL coalesces async flushes (it wakes its writer on buffer size, not on every append) and the single-key put path skips transaction bookkeeping while keeping conflict detection. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
 
 ## Query layer
 

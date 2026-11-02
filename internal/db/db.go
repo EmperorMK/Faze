@@ -268,9 +268,36 @@ func (d *DB) Put(key, value []byte) error {
 	if d.closed.Load() {
 		return ErrClosed
 	}
-	t := d.NewTxn()
-	t.buffer(key, value)
-	return t.Commit()
+	// Fast path: a single-key, write-only auto-commit skips the
+	// transaction machinery (write-set sort, read-set collection,
+	// registration) but keeps the exact commit semantics: conflict
+	// validation, sequence assignment, the conflicts-map claim, WAL
+	// append before memtable apply, and monotonic publication.
+	readSeq := d.visibleSeq.Load()
+	d.commitMu.Lock()
+	if s, ok := d.conflicts[string(key)]; ok && s > readSeq {
+		d.commitMu.Unlock()
+		return ErrConflict
+	}
+	seq := d.seq.Add(1)
+	d.conflicts[string(key)] = seq
+	d.pruneConflicts()
+	d.commitMu.Unlock()
+	e := core.Entry{Key: append([]byte(nil), key...), Value: append([]byte(nil), value...), Seq: seq}
+	if len(value) == 0 {
+		e.Kind = core.KindTomb
+	} else {
+		e.Kind = core.KindPut
+	}
+	if err := d.commit([]core.Entry{e}, seq); err != nil {
+		d.commitMu.Lock()
+		if d.conflicts[string(key)] == seq {
+			delete(d.conflicts, string(key))
+		}
+		d.commitMu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Delete writes a tombstone.
