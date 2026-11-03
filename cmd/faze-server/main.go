@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -106,17 +107,11 @@ type server struct {
 	dir      string
 	started  time.Time
 
-	ids chan uint64
+	nextConnID atomic.Uint64
 }
 
 func (s *server) nextID() uint64 {
-	if s.ids == nil {
-		s.ids = make(chan uint64, 1)
-		s.ids <- 1
-	}
-	id := <-s.ids
-	s.ids <- id + 1
-	return id
+	return s.nextConnID.Add(1)
 }
 
 // Serve accepts connections until the listener closes, one goroutine per
