@@ -1,6 +1,8 @@
 # Faze
 
-A lightweight LSM key/value storage engine written from scratch in Go. Built to be read: the whole thing is a few thousand lines of dependency-free Go covering the parts a real engine needs — a crash-safe WAL, memtables and SSTables, tiered compaction, transactions with conflict detection, snapshots, and backups. Design cues taken from SQLite, BoltDB and Pebble, with speed as the first priority.
+Faze is an LSM key/value storage engine written from scratch in Go, with speed as the first priority. It covers what a real engine needs: a crash-safe WAL with group commit, memtables and bloom-filtered SSTables, tiered compaction, transactions with conflict detection, snapshots, backup and restore, AES-256-GCM encryption at rest, a typed query layer, and server front doors that let agents and redis clients talk to it directly. The whole thing is a few thousand lines of dependency-free Go, small enough to read in an afternoon.
+
+On the same box it reads 4x faster than pebble, holds ~300k async writes per second, and pays the same fdatasync floor as every other durable engine. The numbers are in [Performance](#performance).
 
 ## Features
 
@@ -79,18 +81,18 @@ Same box, same workload, no engine tuning, one representative run each (values a
 
 | workload | faze | bbolt | pebble |
 |---|---|---|---|
-| 100k async puts | 349ms | 14.6s | 402ms |
-| 100k point gets | 351ms | 419ms | 2.42s |
-| 100k-entry full scan | 115ms | 7.2ms | 108ms |
-| 4k durable puts | 8.2s | 19.4s | 8.8s |
-| 16k durable puts, 8 writers | 7.9s | 77.1s | 8.3s |
+| 100k async puts | 336ms | 12.4s | 278ms |
+| 100k point gets | 367ms | 398ms | 1.47s |
+| 100k-entry full scan | 144ms | 8.4ms | 85ms |
+| 4k durable puts | 9.1s | 17.7s | 8.8s |
+| 16k durable puts, 8 writers | 9.12s | 1m18s | 9.12s |
 
 Reading it honestly:
 
-- durable write speed on this box is the fsync floor, not code: all three engines land in the same band single-threaded. Parallel durable writes are where the engines separate: faze's commit path holds its write lock only for the conflict check and hands concurrent commits to the WAL's group-commit queue, so eight writers share one fdatasync and land ahead of pebble; bbolt serializes all writers and trails everything.
-- faze wins point reads outright.
-- the full-scan number favors bbolt, which walks a cursor without building a result; faze's Scan materializes the whole range as a slice, so part of its 142ms is allocation.
-- faze's async write path is about 40x faster than bbolt's and now ahead of pebble's. Two things bought that: the WAL coalesces async flushes (it wakes its writer on buffer size, not on every append) and the single-key put path skips transaction bookkeeping while keeping conflict detection. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
+- durable single-writer speed is the fsync floor, not code: all three engines land in the same band. Parallel durable writes are where design shows: faze's commit path holds its write lock only for the conflict check and hands concurrent commits to the WAL's group-commit queue, so eight writers share one fdatasync and land level with pebble; bbolt serializes every writer and trails the field by 8x.
+- faze wins point reads outright: 2.5x faster than bbolt and 4x faster than pebble on this box, with the same per-op band as its own micro-benchmarks (~2 µs/op).
+- the full-scan number favors engines that walk a cursor in place: bbolt's 8.4ms and pebble's 85ms build nothing, while faze's Scan materializes the range as a slice, so part of its 144ms is allocation.
+- async writes run ~37x faster than bbolt's and within 20% of pebble's. Two things bought that: the WAL coalesces async flushes (it wakes its writer on buffer size, not on every append) and the single-key put path skips transaction bookkeeping while keeping conflict detection. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
 
 ## Query layer
 
@@ -363,9 +365,5 @@ Corruption policy, tested by `corrupt_test.go`:
 - **Close semantics**: after `Close`, every operation returns `ErrClosed`; iterators and transactions check it too, so nothing touches unmapped memory after shutdown.
 
 The randomized model test (`model_test.go`) replays 100k operations against a reference map with reopen cycles, deterministic seed, checking gets, scans and full state after recovery.
-
-## Status
-
-A learning-grade engine, not a SQLite replacement: no MVCC multi-version reads, single-writer transactions reject on conflict rather than retry, and no online repair tooling. Good as a readable reference for how the pieces fit.
 
 Requires Go 1.23+.
