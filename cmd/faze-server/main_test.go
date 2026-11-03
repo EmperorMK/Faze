@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"gitlab.com/emperormk01/faze/internal/db"
+	faze "gitlab.com/emperormk01/faze"
 	"gitlab.com/emperormk01/faze/internal/encrypt"
 )
 
@@ -28,14 +28,14 @@ type testServer struct {
 }
 
 // startServer opens a db in a temp dir and serves it on 127.0.0.1:0.
-func startServer(t *testing.T, password string, opts db.Options) *testServer {
+func startServer(t *testing.T, password string, opts faze.Options) *testServer {
 	t.Helper()
 	if opts.Dir == "" {
 		opts.Dir = t.TempDir()
 	}
-	database, err := db.Open(opts)
+	database, err := faze.Open(opts)
 	if err != nil {
-		t.Fatalf("db.Open: %v", err)
+		t.Fatalf("faze.Open: %v", err)
 	}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -169,7 +169,7 @@ func errStr(v any) string {
 }
 
 func TestPingEchoHello(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	if got := okVal(t, cl.call(t, "PING")); got != "PONG" {
 		t.Fatalf("PING = %q", got)
@@ -200,7 +200,7 @@ func TestPingEchoHello(t *testing.T) {
 }
 
 func TestSetGetRoundTripBinary(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	if got := okVal(t, cl.call(t, "SET", "k1", "v1")); got != "OK" {
 		t.Fatalf("SET = %q", got)
@@ -228,7 +228,7 @@ func TestSetGetRoundTripBinary(t *testing.T) {
 }
 
 func TestSetRejectsOptions(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	if e := errStr(cl.call(t, "SET", "k", "v", "EX", "10")); !strings.Contains(e, "SET key value only") {
 		t.Fatalf("SET EX error = %q", e)
@@ -245,7 +245,7 @@ func TestSetRejectsOptions(t *testing.T) {
 }
 
 func TestDeleteExistsTypeStrlen(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	cl.call(t, "SET", "a", "12345")
 	cl.call(t, "SET", "b", "x")
@@ -273,7 +273,7 @@ func TestDeleteExistsTypeStrlen(t *testing.T) {
 }
 
 func TestMSetMGet(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	if got := okVal(t, cl.call(t, "MSET", "m1", "v1", "m2", "v2")); got != "OK" {
 		t.Fatalf("MSET = %q", got)
@@ -288,7 +288,7 @@ func TestMSetMGet(t *testing.T) {
 }
 
 func TestSetNx(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	if n := intVal(t, cl.call(t, "SETNX", "n", "1")); n != 1 {
 		t.Fatalf("first SETNX = %d, want 1", n)
@@ -302,7 +302,7 @@ func TestSetNx(t *testing.T) {
 }
 
 func TestKeysScanAndGlob(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	for i := 0; i < 12; i++ {
 		name := fmt.Sprintf("user:%02d", i)
@@ -363,7 +363,7 @@ func TestKeysScanAndGlob(t *testing.T) {
 }
 
 func TestDbsizeInfoStats(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	if n := intVal(t, cl.call(t, "DBSIZE")); n != 0 {
 		t.Fatalf("empty DBSIZE = %d", n)
@@ -384,7 +384,7 @@ func TestDbsizeInfoStats(t *testing.T) {
 }
 
 func TestUnknownCommand(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	if e := errStr(cl.call(t, "NOSUCH")); !strings.Contains(e, "unknown command") {
 		t.Fatalf("unknown command error = %q", e)
@@ -395,7 +395,7 @@ func TestUnknownCommand(t *testing.T) {
 }
 
 func TestAuthRequiredAndWorking(t *testing.T) {
-	ts := startServer(t, "sekret", db.Options{})
+	ts := startServer(t, "sekret", faze.Options{})
 	cl := dial(t, ts)
 	if e := errStr(cl.call(t, "SET", "k", "v")); !strings.Contains(e, "NOAUTH") {
 		t.Fatalf("unauthed SET error = %q", e)
@@ -410,7 +410,7 @@ func TestAuthRequiredAndWorking(t *testing.T) {
 		t.Fatalf("SET after AUTH = %q", got)
 	}
 	// an authless server refuses AUTH
-	ts2 := startServer(t, "", db.Options{})
+	ts2 := startServer(t, "", faze.Options{})
 	cl2 := dial(t, ts2)
 	if e := errStr(cl2.call(t, "AUTH", "x")); !strings.Contains(e, "no password is configured") {
 		t.Fatalf("AUTH on open server = %q", e)
@@ -418,7 +418,7 @@ func TestAuthRequiredAndWorking(t *testing.T) {
 }
 
 func TestInlineCommand(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	fmt.Fprint(cl.c, "PING\r\n")
 	if got := okVal(t, cl.readReply(t)); got != "PONG" {
@@ -427,7 +427,7 @@ func TestInlineCommand(t *testing.T) {
 }
 
 func TestPipelining(t *testing.T) {
-	ts := startServer(t, "", db.Options{})
+	ts := startServer(t, "", faze.Options{})
 	cl := dial(t, ts)
 	// three commands in one write; replies come back in order
 	fmt.Fprint(cl.c, "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"+
@@ -445,7 +445,7 @@ func TestPipelining(t *testing.T) {
 }
 
 func TestConcurrentConnections(t *testing.T) {
-	ts := startServer(t, "", db.Options{NoSync: true})
+	ts := startServer(t, "", faze.Options{NoSync: true})
 	const writers = 8
 	const perWriter = 50
 	var wg sync.WaitGroup
@@ -495,14 +495,14 @@ func TestEncryptedServerRoundTrip(t *testing.T) {
 	if err := os.WriteFile(keyPath, []byte("correct horse battery staple"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ts := startServer(t, "", db.Options{Dir: dir, Encryption: encryptConfigFor(t, keyPath)})
+	ts := startServer(t, "", faze.Options{Dir: dir, Encryption: encryptConfigFor(t, keyPath)})
 	cl := dial(t, ts)
 	cl.call(t, "SET", "secret", "sealed")
 	if got := str(t, cl.call(t, "GET", "secret")); got != "sealed" {
 		t.Fatalf("encrypted GET = %q", got)
 	}
 	// reopening the same dir without the key must fail
-	if _, err := db.Open(db.Options{Dir: dir}); err == nil {
+	if _, err := faze.Open(faze.Options{Dir: dir}); err == nil {
 		t.Fatal("opened encrypted db without a key")
 	}
 }
@@ -575,7 +575,7 @@ func TestSubprocessServerEndToEnd(t *testing.T) {
 		t.Fatal("server did not exit on SIGTERM")
 	}
 	// and the data is still there on reopen
-	reopened, err := db.Open(db.Options{Dir: dir, NoSync: true})
+	reopened, err := faze.Open(faze.Options{Dir: dir, NoSync: true})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

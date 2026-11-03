@@ -21,7 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gitlab.com/emperormk01/faze/internal/db"
+	faze "gitlab.com/emperormk01/faze"
 	"gitlab.com/emperormk01/faze/internal/encrypt"
 )
 
@@ -43,7 +43,7 @@ func main() {
 		usage()
 	}
 	if args[0] == "verify" {
-		sts, err := db.Verify(*dir, encCfg)
+		sts, err := faze.Verify(*dir, encCfg)
 		fatal(err)
 		bad := 0
 		files := make([]map[string]any, 0, len(sts))
@@ -82,14 +82,14 @@ func main() {
 		return
 	}
 
-	opts := db.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
+	opts := faze.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
 	if *profile != "" {
-		if err := opts.ApplyProfile(db.Profile(*profile)); err != nil {
+		if err := opts.ApplyProfile(faze.Profile(*profile)); err != nil {
 			fmt.Fprintln(os.Stderr, "faze:", err)
 			os.Exit(2)
 		}
 	}
-	d, err := db.Open(opts)
+	d, err := faze.Open(opts)
 	fatal(err)
 	defer d.Close()
 
@@ -109,7 +109,7 @@ func main() {
 			switch {
 			case err == nil:
 				emit(map[string]any{"found": true, "key": enc([]byte(args[1])), "value": enc(v)})
-			case err == db.ErrNotFound:
+			case err == faze.ErrNotFound:
 				emit(map[string]any{"found": false, "key": enc([]byte(args[1]))})
 			default:
 				fatal(err)
@@ -119,7 +119,7 @@ func main() {
 			}
 			return
 		}
-		if err == db.ErrNotFound {
+		if err == faze.ErrNotFound {
 			fmt.Println("not found")
 			os.Exit(1)
 		}
@@ -167,7 +167,7 @@ func main() {
 		fmt.Printf("backup written to %s in %s\n", args[1], time.Since(start).Round(time.Millisecond))
 	case "restore":
 		need(args, 3)
-		nd, err := db.Restore(args[1], args[2], db.Options{Dir: args[2], Encryption: encCfg})
+		nd, err := faze.Restore(args[1], args[2], faze.Options{Dir: args[2], Encryption: encCfg})
 		fatal(err)
 		defer nd.Close()
 		fmt.Println("restored; spot check:")
@@ -205,7 +205,7 @@ func emit(v any) {
 	fmt.Println(string(buf))
 }
 
-func runBench(d *db.DB, n int) {
+func runBench(d *faze.DB, n int) {
 	// Sequential writes, then point reads, then range scan.
 	keys := make([][]byte, n)
 	for i := 0; i < n; i++ {
@@ -235,7 +235,7 @@ func runBench(d *db.DB, n int) {
 	fmt.Print(d.Stats().String())
 }
 
-func runDemo(d *db.DB) {
+func runDemo(d *faze.DB) {
 	for i := 0; i < 20000; i++ {
 		k := []byte(fmt.Sprintf("user:%06d", i))
 		fatal(d.Put(k, []byte(fmt.Sprintf("value-%d", i))))

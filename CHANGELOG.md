@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Added a public Go API: the engine now lives in `package faze` at the module root (`gitlab.com/emperormk01/faze`), the industry-standard layout (pebble, bbolt, badger). `internal/db` is gone; importers switch the import path to the module root and `db.` to `faze.` with an unchanged API surface. The at-rest encryption config is public as `faze.EncryptionConfig` / `faze.NewEncryptionConfig`.
 - Fixed: `get` on a missing key now exits 1 (it printed "not found" but exited 0, so scripts could not tell a hit from a miss without `-json`). The message is unchanged; `-json` mode also exits 1 on `found: false`.
 - Fixed README quick start: the restore line now shows both arguments (`restore BACKUP NEWDIR`); it showed one and copy-pasting it failed.
 - Fixed: `-keyenv ""` now disables the env key fallback in `faze` and `faze-mcp` as documented (it previously fell back to `FAZE_MASTER_KEY`). The flag default is now `FAZE_MASTER_KEY` itself.

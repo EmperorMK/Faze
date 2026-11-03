@@ -27,7 +27,7 @@ import (
 	"syscall"
 	"time"
 
-	"gitlab.com/emperormk01/faze/internal/db"
+	faze "gitlab.com/emperormk01/faze"
 	"gitlab.com/emperormk01/faze/internal/encrypt"
 	"gitlab.com/emperormk01/faze/internal/resp"
 )
@@ -69,11 +69,11 @@ func main() {
 	encCfg, err := loadEncryptionKey(*keyfile, *keyenv)
 	fatal(err)
 
-	opts := db.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
+	opts := faze.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
 	if *profile != "" {
-		fatal(opts.ApplyProfile(db.Profile(*profile)))
+		fatal(opts.ApplyProfile(faze.Profile(*profile)))
 	}
-	database, err := db.Open(opts)
+	database, err := faze.Open(opts)
 	fatal(err)
 	defer database.Close()
 
@@ -102,7 +102,7 @@ func main() {
 // server holds the engine. Every connection runs independently; the
 // engine serializes commits.
 type server struct {
-	db       *db.DB
+	db       *faze.DB
 	password string
 	dir      string
 	started  time.Time
@@ -682,7 +682,7 @@ func hello(w *bufio.Writer, c *connState) bool {
 	return true
 }
 
-func isNotFound(err error) bool { return err == db.ErrNotFound }
+func isNotFound(err error) bool { return err == faze.ErrNotFound }
 
 func wrongArity(w *bufio.Writer, name string) bool {
 	return errf(w, "ERR", "wrong number of arguments for %q", name)
@@ -710,7 +710,7 @@ func ioErr(w *bufio.Writer, err error) bool {
 
 // engineErr turns an engine error into an error reply.
 func engineErr(w *bufio.Writer, err error) bool {
-	if err == db.ErrLocked {
+	if err == faze.ErrLocked {
 		return errf(w, "ERR", "data directory locked by another process")
 	}
 	return errf(w, "ERR", "%v", err)

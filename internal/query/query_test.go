@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"gitlab.com/emperormk01/faze/internal/db"
+	faze "gitlab.com/emperormk01/faze"
 )
 
 func testSchema() Schema {
@@ -106,10 +106,10 @@ func tupleEq(a, b Tuple) bool {
 	return true
 }
 
-func openDB(t *testing.T) *db.DB {
+func openDB(t *testing.T) *faze.DB {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "data")
-	d, err := db.Open(db.Options{Dir: dir, MemTableSize: 2048})
+	d, err := faze.Open(faze.Options{Dir: dir, MemTableSize: 2048})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -189,7 +189,7 @@ func bruteForce(s Schema, rows []Tuple, preds []Predicate) []Tuple {
 	return out
 }
 
-func loadRows(t *testing.T, d *db.DB, s Schema, rows []Tuple) {
+func loadRows(t *testing.T, d *faze.DB, s Schema, rows []Tuple) {
 	t.Helper()
 	for _, tu := range rows {
 		k, err := s.Key(tu)
@@ -351,7 +351,7 @@ var _ = fmt.Sprintf
 func TestFlushOverwrites(t *testing.T) {
 	s := testSchema()
 	dir := filepath.Join(t.TempDir(), "data")
-	d, err := db.Open(db.Options{Dir: dir, MemTableSize: 2048})
+	d, err := faze.Open(faze.Options{Dir: dir, MemTableSize: 2048})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestFlushOverwrites(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	d2, err := db.Open(db.Options{Dir: dir})
+	d2, err := faze.Open(faze.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

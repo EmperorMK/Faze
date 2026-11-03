@@ -23,7 +23,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"gitlab.com/emperormk01/faze/internal/db"
+	faze "gitlab.com/emperormk01/faze"
 	"gitlab.com/emperormk01/faze/internal/encrypt"
 	"gitlab.com/emperormk01/faze/internal/query"
 )
@@ -59,18 +59,18 @@ func main() {
 	dataDir = *dir
 
 	var (
-		store   *db.DB
+		store   *faze.DB
 		openErr error
 	)
-	open := func() (*db.DB, error) {
+	open := func() (*faze.DB, error) {
 		if store == nil && openErr == nil {
-			opts := db.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
+			opts := faze.Options{Dir: *dir, NoSync: *nosync, Encryption: encCfg}
 			if *profile != "" {
-				if err := opts.ApplyProfile(db.Profile(*profile)); err != nil {
+				if err := opts.ApplyProfile(faze.Profile(*profile)); err != nil {
 					return nil, err
 				}
 			}
-			store, openErr = db.Open(opts)
+			store, openErr = faze.Open(opts)
 		}
 		return store, openErr
 	}
@@ -242,7 +242,7 @@ func fail(format string, a ...any) map[string]any {
 	return map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": fmt.Sprintf(format, a...)}}}
 }
 
-func callTool(open func() (*db.DB, error), name string, args json.RawMessage) map[string]any {
+func callTool(open func() (*faze.DB, error), name string, args json.RawMessage) map[string]any {
 	var a map[string]any
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -251,7 +251,7 @@ func callTool(open func() (*db.DB, error), name string, args json.RawMessage) ma
 	}
 
 	if name == "verify" {
-		sts, err := db.Verify(dataDir, encCfg)
+		sts, err := faze.Verify(dataDir, encCfg)
 		if err != nil {
 			return fail("verify: %v", err)
 		}
@@ -296,7 +296,7 @@ func callTool(open func() (*db.DB, error), name string, args json.RawMessage) ma
 			return fail("%v", err)
 		}
 		v, err := d.Get(key)
-		if err == db.ErrNotFound {
+		if err == faze.ErrNotFound {
 			return text(map[string]any{"found": false, "key": b64able(key)})
 		}
 		if err != nil {
@@ -409,7 +409,7 @@ func parseSchema(a map[string]any) (query.Schema, map[string]any, error) {
 }
 
 // runInsert writes rows through a typed schema.
-func runInsert(d *db.DB, a map[string]any) map[string]any {
+func runInsert(d *faze.DB, a map[string]any) map[string]any {
 	schema, _, err := parseSchema(a)
 	if err != nil {
 		return fail("%v", err)
@@ -446,7 +446,7 @@ func runInsert(d *db.DB, a map[string]any) map[string]any {
 	return text(map[string]any{"ok": true, "written": written})
 }
 
-func runQuery(d *db.DB, a map[string]any) map[string]any {
+func runQuery(d *faze.DB, a map[string]any) map[string]any {
 	schema, _, err := parseSchema(a)
 	if err != nil {
 		return fail("%v", err)

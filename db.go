@@ -1,6 +1,6 @@
-// Package db implements Faze, a small LSM-tree key/value engine with
+// Package faze implements Faze, a small LSM-tree key/value engine with
 // WAL-backed crash recovery, MVCC transactions and leveled compaction.
-package db
+package faze
 
 import (
 	"context"

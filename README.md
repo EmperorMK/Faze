@@ -23,7 +23,9 @@ A lightweight LSM key/value storage engine written from scratch in Go. Built to 
 Library:
 
 ```go
-db, err := db.Open(db.Options{Dir: "/tmp/mydata"})
+import "gitlab.com/emperormk01/faze"
+
+db, err := faze.Open(faze.Options{Dir: "/tmp/mydata"})
 if err != nil { panic(err) }
 defer db.Close()
 
@@ -32,7 +34,7 @@ v, _ := db.Get([]byte("user:1"))
 
 // durable writes are the default; every commit returns after fdatasync.
 // async mode and the group-commit window are options:
-db2, _ := db.Open(db.Options{
+db2, _ := faze.Open(faze.Options{
     Dir:              "/tmp/mydata",
     NoSync:           true,                      // trade durability for speed
     GroupCommitDelay: 2 * time.Millisecond,      // batch concurrent durable commits into one fsync
@@ -71,7 +73,7 @@ Measured on a 2-core Intel Xeon @ 2.20GHz (Go 1.23, ext4-backed overlay fs). Dur
 | durable writes, single writer | ~2.4 ms/op (the fdatasync floor) |
 | durable writes, 8 writers in parallel | ~0.65 ms/op (the WAL batches concurrent commits into one fdatasync) |
 
-Benchmarks: `go test -bench . ./internal/db`.
+Benchmarks: `go test -bench .`.
 
 Same box, same workload, no engine tuning, one representative run each (values are 100 bytes, keys are 8-byte integers):
 
@@ -190,11 +192,11 @@ Picking knobs one at a time is work, so faze ships four named presets.
 Pass one at setup and the engine shapes itself for that workload:
 
 ```go
-opts := db.Options{Dir: "/data/faze"}
-if err := opts.ApplyProfile(db.ProfileHotReads); err != nil { ... }
+opts := faze.Options{Dir: "/data/faze"}
+if err := opts.ApplyProfile(faze.ProfileHotReads); err != nil { ... }
 // any single knob can still be overridden after the profile
 opts.MemTableSize = 8 << 20
-d := db.Open(opts)
+d := faze.Open(opts)
 ```
 
 On the CLI: `faze -dir /data/faze -profile hot-reads ...` (same for
@@ -263,9 +265,9 @@ exists in process memory for the lifetime of the open database and is
 supplied at open time.
 
 ```go
-cfg, err := encrypt.NewConfig([]byte("your passphrase or 32 raw bytes"))
+cfg, err := faze.NewEncryptionConfig([]byte("your passphrase or 32 raw bytes"))
 if err != nil { ... }
-d, err := db.Open(db.Options{Dir: "/data/faze", Encryption: cfg})
+d, err := faze.Open(faze.Options{Dir: "/data/faze", Encryption: cfg})
 ```
 
 On the CLI and MCP server: `faze -dir /data/faze -keyfile /etc/faze/key
@@ -288,7 +290,7 @@ key in a secret manager or a 0600 file; a key in an environment
 variable is readable by anything that can read your process
 environment.
 
-**Behavior, all tested in `internal/db/encrypt_test.go`:**
+**Behavior, all tested in `encrypt_test.go`:**
 
 - A database opened without a key is refused with `ErrEncrypted`; the
   wrong key is refused with `ErrWrongKey`. Both branch with `errors.Is`
@@ -300,7 +302,7 @@ environment.
 - Crash recovery replays and decrypts the WAL the same way it replays
   plaintext: a clean prefix, an unreadable tail truncated.
 - Backups carry their source's encryption; restore requires the same
-  key. `db.Verify` and `faze verify` check an encrypted directory with
+  key. `faze.Verify` and `faze verify` check an encrypted directory with
   the key and flag it under the wrong one.
 - Authentication is position-bound: each record and block is sealed
   with its file scope, kind and offset as additional data, so
@@ -329,14 +331,16 @@ in-place re-encrypt later.
 ## Design
 
 ```
-cmd/faze/        CLI and demo driver
+faze (root)       the engine: LSM levels, compaction, transactions,
+                  snapshots, backup/restore, file locking
+cmd/faze/         CLI and demo driver
+cmd/faze-mcp/     MCP server for agents
+cmd/faze-server/  RESP2 TCP server
 internal/core/    shared types (Entry, batches)
 internal/wal/     write-ahead log: write queue, group commit, crc32 recovery
 internal/memtable/ in-memory sorted table
-internal/sst/     SST format v2: blocks, index, bloom filter
+internal/sst/     SST format v3: blocks, index, bloom filter
 internal/query/   typed schemas, compiled plans, bounded scans
-internal/db/      the engine: LSM levels, compaction, transactions,
-                  snapshots, backup/restore, file locking
 ```
 
 Write path: `Put` → WAL commit (batched, fsynced) → memtable → flush to L0 SST → tiered compaction. Read path: memtable → L0 → lower levels, with bloom filters and range skips pruning candidates before any block is touched.
@@ -344,21 +348,21 @@ Write path: `Put` → WAL commit (batched, fsynced) → memtable → flush to L0
 ## Errors and recovery
 
 ```go
-v, err := db.Get([]byte("user:1"))
+v, err := faze.Get([]byte("user:1"))
 switch {
-case errors.Is(err, db.ErrNotFound):   // key has no live value
-case errors.Is(err, db.ErrCorrupt):    // a table failed its integrity check
-case errors.Is(err, db.ErrClosed):     // database was closed
+case errors.Is(err, faze.ErrNotFound):   // key has no live value
+case errors.Is(err, faze.ErrCorrupt):    // a table failed its integrity check
+case errors.Is(err, faze.ErrClosed):     // database was closed
 }
 ```
 
-Corruption policy, tested by `internal/db/corrupt_test.go`:
+Corruption policy, tested by `corrupt_test.go`:
 
 - **WAL**: replay stops at the first record that fails its CRC or its decode; everything from that point is treated as the corrupt tail and truncated on open. The recovered state is always a contiguous prefix of acknowledged writes (verified byte-for-byte by the tests, mid-file corruption included).
 - **SSTables**: a block that fails its CRC (or a file with a bad footer) makes `Get` and `Scan` return `ErrCorrupt` rather than a silent miss.
 - **Close semantics**: after `Close`, every operation returns `ErrClosed`; iterators and transactions check it too, so nothing touches unmapped memory after shutdown.
 
-The randomized model test (`internal/db/model_test.go`) replays 100k operations against a reference map with reopen cycles, deterministic seed, checking gets, scans and full state after recovery.
+The randomized model test (`model_test.go`) replays 100k operations against a reference map with reopen cycles, deterministic seed, checking gets, scans and full state after recovery.
 
 ## Status
 

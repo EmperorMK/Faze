@@ -18,8 +18,8 @@ import (
 	"fmt"
 	"sort"
 
+	faze "gitlab.com/emperormk01/faze"
 	"gitlab.com/emperormk01/faze/internal/core"
-	"gitlab.com/emperormk01/faze/internal/db"
 )
 
 // FieldType enumerates the field encodings the layer supports.
@@ -588,13 +588,13 @@ func Compile(s Schema, preds []Predicate) (*Plan, error) {
 
 // Run executes the plan as one ScanContext over its seek range and
 // filters the residue in memory. Rows come back in key order.
-func (p *Plan) Run(ctx context.Context, d *db.DB) ([]Tuple, error) {
+func (p *Plan) Run(ctx context.Context, d *faze.DB) ([]Tuple, error) {
 	// A plan with every key field pinned is one exact key: serve it
 	// with a point Get instead of spinning up a scan. Same answer,
 	// same cost as the engine's own Get.
 	if p.point && len(p.resid) == 0 {
 		v, err := d.Get(p.start)
-		if err == db.ErrNotFound {
+		if err == faze.ErrNotFound {
 			return nil, nil
 		}
 		if err != nil {

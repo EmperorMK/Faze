@@ -1,4 +1,4 @@
-package db
+package faze
 
 import (
 	"encoding/json"

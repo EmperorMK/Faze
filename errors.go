@@ -1,4 +1,4 @@
-package db
+package faze
 
 import "errors"
 
@@ -42,3 +42,14 @@ var ErrEncrypted = encrypt.ErrEncrypted
 // ErrWrongKey is returned when data on disk was sealed under a
 // different master key than the one supplied.
 var ErrWrongKey = encrypt.ErrWrongKey
+
+// EncryptionConfig is the public form of the at-rest encryption
+// configuration. Assign it to Options.Encryption to open an encrypted
+// database; NewEncryptionConfig builds one from raw key material.
+type EncryptionConfig = encrypt.Config
+
+// NewEncryptionConfig builds an encryption configuration from raw key
+// material (any length; stretched internally).
+func NewEncryptionConfig(material []byte) (*EncryptionConfig, error) {
+	return encrypt.NewConfig(material)
+}

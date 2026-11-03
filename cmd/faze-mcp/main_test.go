@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"gitlab.com/emperormk01/faze/internal/db"
+	faze "gitlab.com/emperormk01/faze"
 	"gitlab.com/emperormk01/faze/internal/query"
 )
 
@@ -203,18 +203,18 @@ func TestCoerce(t *testing.T) {
 
 // --- in-process tool tests ---
 
-func testOpen(t *testing.T) (func() (*db.DB, error), string) {
+func testOpen(t *testing.T) (func() (*faze.DB, error), string) {
 	t.Helper()
 	dir := t.TempDir()
-	d, err := db.Open(db.Options{Dir: dir, NoSync: true})
+	d, err := faze.Open(faze.Options{Dir: dir, NoSync: true})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	t.Cleanup(func() { d.Close() })
-	return func() (*db.DB, error) { return d, nil }, dir
+	return func() (*faze.DB, error) { return d, nil }, dir
 }
 
-func call(t *testing.T, open func() (*db.DB, error), name string, args map[string]any) map[string]any {
+func call(t *testing.T, open func() (*faze.DB, error), name string, args map[string]any) map[string]any {
 	t.Helper()
 	raw, err := json.Marshal(args)
 	if err != nil {
@@ -362,7 +362,7 @@ func TestCallToolVerifyOffline(t *testing.T) {
 	}
 }
 
-func dclose(open func() (*db.DB, error)) error {
+func dclose(open func() (*faze.DB, error)) error {
 	d, err := open()
 	if err != nil {
 		return err
