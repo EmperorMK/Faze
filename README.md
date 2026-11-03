@@ -22,6 +22,12 @@ On the same box it reads 4x faster than pebble, holds ~300k async writes per sec
 
 ## Quick start
 
+Install: download a [release tarball](https://gitlab.com/emperormk01/faze/-/releases) (linux and darwin, amd64 and arm64, with SHA256SUMS), or
+
+```sh
+go install gitlab.com/emperormk01/faze/cmd/faze@latest
+```
+
 Library:
 
 ```go
