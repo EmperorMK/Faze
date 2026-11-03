@@ -29,7 +29,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"gitlab.com/emperormk01/faze/internal/core"
@@ -297,10 +296,6 @@ func (w *WAL) commitWait() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.werr
-}
-
-func fdatasync(f *os.File) error {
-	return syscall.Fdatasync(int(f.Fd()))
 }
 
 // Append encodes one batch record into the write buffer. With syncing
