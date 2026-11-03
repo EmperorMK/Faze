@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Fixed: `get` on a missing key now exits 1 (it printed "not found" but exited 0, so scripts could not tell a hit from a miss without `-json`). The message is unchanged; `-json` mode also exits 1 on `found: false`.
+- Fixed README quick start: the restore line now shows both arguments (`restore BACKUP NEWDIR`); it showed one and copy-pasting it failed.
 - Fixed: `-keyenv ""` now disables the env key fallback in `faze` and `faze-mcp` as documented (it previously fell back to `FAZE_MASTER_KEY`). The flag default is now `FAZE_MASTER_KEY` itself.
 
 - Fixed parallel durable writes: `Txn.Commit` held the commit mutex across

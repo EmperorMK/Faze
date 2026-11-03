@@ -48,7 +48,7 @@ go build ./cmd/faze
 ./faze --dir /tmp/mydata scan k0 k9
 ./faze --dir /tmp/mydata stats
 ./faze --dir /tmp/mydata backup /tmp/backup.bak
-./faze --dir /tmp/mydata restore /tmp/backup.bak
+./faze --dir /tmp/mydata restore /tmp/backup.bak /tmp/restored
 ./faze --dir /tmp/mydata -nosync bench 500000
 ./faze --dir /tmp/mydata -json get key        # machine-readable output
 ./faze --dir /tmp/mydata -json verify
@@ -57,7 +57,7 @@ go build ./cmd/faze
 `-json` works on get, scan, stats, put, delete and verify: structured
 output on stdout for agents and scripts. Byte fields are strings when
 valid UTF-8, base64 `<field>_b64` fields otherwise. Exit codes: 0
-success, 1 error or failed verify, 2 usage.
+success, 1 error, `get` on a missing key, or failed verify, 2 usage.
 
 ## Performance
 

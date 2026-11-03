@@ -114,11 +114,14 @@ func main() {
 			default:
 				fatal(err)
 			}
+			if err != nil {
+				os.Exit(1) // a miss is a miss in every mode
+			}
 			return
 		}
 		if err == db.ErrNotFound {
 			fmt.Println("not found")
-			return
+			os.Exit(1)
 		}
 		fatal(err)
 		fmt.Println(string(v))

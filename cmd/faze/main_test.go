@@ -63,7 +63,7 @@ func TestCLIEndToEnd(t *testing.T) {
 	if out, _, code := runCLI(t, exe, dir, "get", "alpha"); code != 0 || out != "one\n" {
 		t.Fatalf("get: code=%d out=%q", code, out)
 	}
-	if out, _, code := runCLI(t, exe, dir, "get", "nope"); code != 0 || out != "not found\n" {
+	if out, _, code := runCLI(t, exe, dir, "get", "nope"); code != 1 || out != "not found\n" {
 		t.Fatalf("get missing: code=%d out=%q", code, out)
 	}
 	if out, _, code := runCLI(t, exe, dir, "scan", "alpha", "betaz"); code != 0 ||
@@ -73,7 +73,7 @@ func TestCLIEndToEnd(t *testing.T) {
 	if out, _, code := runCLI(t, exe, dir, "delete", "beta"); code != 0 || out != "deleted beta\n" {
 		t.Fatalf("delete: code=%d out=%q", code, out)
 	}
-	if out, _, code := runCLI(t, exe, dir, "get", "beta"); code != 0 || out != "not found\n" {
+	if out, _, code := runCLI(t, exe, dir, "get", "beta"); code != 1 || out != "not found\n" {
 		t.Fatalf("get after delete: code=%d out=%q", code, out)
 	}
 
@@ -113,7 +113,7 @@ func TestCLIJSONOutput(t *testing.T) {
 	}
 
 	out, _, code = runCLI(t, exe, dir, "-json", "get", "nope")
-	if code != 0 || json.Unmarshal([]byte(out), &m) != nil || m["found"] != false {
+	if code != 1 || json.Unmarshal([]byte(out), &m) != nil || m["found"] != false {
 		t.Fatalf("get missing -json: code=%d out=%q", code, out)
 	}
 
