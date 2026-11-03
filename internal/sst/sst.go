@@ -403,6 +403,15 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 	if legacy {
 		foot = mm[size-64:]
 		ver = binary.LittleEndian.Uint64(foot[8:16])
+		if ver >= 3 {
+			// A v3 footer is footerSize bytes with its magic at
+			// size-footerSize, so magic at size-64 cannot be a legacy
+			// v1/v2 footer: it is a v3 file truncated inside its own
+			// footer. The fields below would read past the 64-byte
+			// slice and panic.
+			f.Close()
+			return nil, fmt.Errorf("sst: %s truncated footer: %w", path, core.ErrCorrupt)
+		}
 		if ver > uint64(version) {
 			f.Close()
 			return nil, fmt.Errorf("sst: %s format version %d is newer than this build (%d): %w", path, ver, version, core.ErrFormat)

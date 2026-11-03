@@ -1,6 +1,7 @@
 package sst
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,11 +10,11 @@ import (
 )
 
 // seedSST writes one valid table so the fuzzer starts from real format bytes.
-func seedSST(f *testing.F) []byte {
-	path := filepath.Join(f.TempDir(), "seed.sst")
+func seedSST(t testing.TB) []byte {
+	path := filepath.Join(t.TempDir(), "seed.sst")
 	w, err := NewWriter(path, 4096, nil)
 	if err != nil {
-		f.Fatalf("new writer: %v", err)
+		t.Fatalf("new writer: %v", err)
 	}
 	for i := 0; i < 50; i++ {
 		w.Add(core.Entry{
@@ -24,11 +25,11 @@ func seedSST(f *testing.F) []byte {
 		})
 	}
 	if err := w.Finish(); err != nil {
-		f.Fatalf("finish: %v", err)
+		t.Fatalf("finish: %v", err)
 	}
 	seed, err := os.ReadFile(path)
 	if err != nil {
-		f.Fatalf("read seed: %v", err)
+		t.Fatalf("read seed: %v", err)
 	}
 	return seed
 }
@@ -37,6 +38,12 @@ func seedSST(f *testing.F) []byte {
 // a panic anywhere in the decoder is not.
 func FuzzOpen(f *testing.F) {
 	f.Add(seedSST(f))
+	// A v3 file truncated inside its footer: the magic now sits 64 bytes
+	// from EOF, which used to send Open down the legacy path and panic
+	// reading footer[64:72]. Must return an error, never panic.
+	trunc := seedSST(f)
+	trunc = trunc[:len(trunc)-8]
+	f.Add(trunc)
 	f.Add([]byte(nil))
 	f.Add([]byte("not a table"))
 
@@ -59,6 +66,20 @@ func FuzzOpen(f *testing.F) {
 		_, _ = r.SeqRange()
 		_, _ = r.FirstKey(), r.MayContain([]byte("a"))
 	})
+}
+
+// TestOpenTruncatedV3Footer pins the crash-truncation case as an
+// ordinary regression test: Open must report ErrCorrupt, not panic.
+func TestOpenTruncatedV3Footer(t *testing.T) {
+	data := seedSST(t)[:len(seedSST(t))-8]
+	path := filepath.Join(t.TempDir(), "trunc.sst")
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Open(path, nil)
+	if !errors.Is(err, core.ErrCorrupt) {
+		t.Fatalf("want ErrCorrupt, got %v", err)
+	}
 }
 
 // FuzzDecodeEntry fuzzes the per-entry block decoder directly: malformed
