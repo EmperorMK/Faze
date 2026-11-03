@@ -2,13 +2,10 @@
 
 package wal
 
-import (
-	"os"
-	"syscall"
-)
+import "syscall"
 
 // fdatasync flushes file data without the inode metadata, the cheaper
 // durability barrier Linux provides.
-func fdatasync(f *os.File) error {
+func fdatasync(f fileHandle) error {
 	return syscall.Fdatasync(int(f.Fd()))
 }

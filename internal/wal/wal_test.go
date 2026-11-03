@@ -1,7 +1,11 @@
 package wal
 
 import (
+	"errors"
+	"io"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"gitlab.com/emperormk01/faze/internal/core"
@@ -91,4 +95,122 @@ func TestTornTailIsDetectedAndTruncated(t *testing.T) {
 func fileStat(path string) (int64, error) {
 	st, err := osStat(path)
 	return st, err
+}
+
+// flakyFile fails its next n writes with err after landing a partial
+// write of half the payload (a torn tail); everything else passes
+// through to the real file.
+type flakyFile struct {
+	*os.File
+	n   int
+	err error
+}
+
+func (f *flakyFile) Write(p []byte) (int, error) {
+	if f.n > 0 {
+		f.n--
+		if len(p) > 1 {
+			f.File.Write(p[:len(p)/2])
+		}
+		return len(p) / 2, f.err
+	}
+	return f.File.Write(p)
+}
+
+// A transient write error (ENOSPC) returns to the caller without
+// wedging the log: the partial tail is truncated back and the next
+// append re-attempts the write.
+func TestTransientWriteErrorRecovers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, err := Open(path, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec1 := Record{Seq: 1, Entries: []core.Entry{{Key: []byte("a"), Value: []byte("1"), Seq: 1, Kind: core.KindPut}}}
+	if err := w.Append(rec1); err != nil {
+		t.Fatal(err)
+	}
+	good := w.Size()
+
+	w.f = &flakyFile{File: w.f.(*os.File), n: 1, err: syscall.ENOSPC}
+	rec2 := Record{Seq: 2, Entries: []core.Entry{{Key: []byte("b"), Value: []byte("2"), Seq: 2, Kind: core.KindPut}}}
+	err = w.Append(rec2)
+	if err == nil || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("want ENOSPC, got %v", err)
+	}
+	if w.werr != nil {
+		t.Fatalf("transient error wedged the log: %v", w.werr)
+	}
+	if st, serr := os.Stat(path); serr != nil || st.Size() != good {
+		t.Fatalf("disk tail not rolled back: size %v, want %d", st, good)
+	}
+	if w.Size() != good {
+		t.Fatalf("logical size not rolled back: %d, want %d", w.Size(), good)
+	}
+	// The next append re-issues the write and the log replays clean.
+	if err := w.Append(rec2); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+
+	recs, _, err := Replay(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("got %d records after recovery, want 2", len(recs))
+	}
+	if recs[0].Seq != 1 || recs[1].Seq != 2 || len(recs[1].Entries) != 1 || string(recs[1].Entries[0].Key) != "b" {
+		t.Fatalf("replay mismatch: %+v", recs)
+	}
+}
+
+// A non-transient write error (EIO) stays sticky: appends fail-stop.
+func TestNonTransientWriteErrorFailStops(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, err := Open(path, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec1 := Record{Seq: 1, Entries: []core.Entry{{Key: []byte("a"), Value: []byte("1"), Seq: 1, Kind: core.KindPut}}}
+	if err := w.Append(rec1); err != nil {
+		t.Fatal(err)
+	}
+
+	w.f = &flakyFile{File: w.f.(*os.File), n: 1, err: syscall.EIO}
+	rec2 := Record{Seq: 2, Entries: []core.Entry{{Key: []byte("b"), Value: []byte("2"), Seq: 2, Kind: core.KindPut}}}
+	err = w.Append(rec2)
+	if err == nil || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("want EIO, got %v", err)
+	}
+	if w.werr == nil || !errors.Is(w.werr, syscall.EIO) {
+		t.Fatalf("EIO did not stick: %v", w.werr)
+	}
+	rec3 := Record{Seq: 3, Entries: []core.Entry{{Key: []byte("c"), Value: []byte("3"), Seq: 3, Kind: core.KindPut}}}
+	if err := w.Append(rec3); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("append not refused after sticky error: %v", err)
+	}
+	w.Close()
+
+	// The rollback still cleaned the tail: only record 1 survives.
+	recs, _, err := Replay(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].Seq != 1 {
+		t.Fatalf("expected only record 1 after fail-stop, got %+v", recs)
+	}
+}
+
+func TestTransientClassification(t *testing.T) {
+	for _, e := range []error{syscall.ENOSPC, syscall.EDQUOT, syscall.ENFILE, syscall.EMFILE} {
+		if !transientErr(e) {
+			t.Errorf("%v should be transient", e)
+		}
+	}
+	for _, e := range []error{syscall.EIO, io.ErrUnexpectedEOF, errors.New("boom")} {
+		if transientErr(e) {
+			t.Errorf("%v should be sticky", e)
+		}
+	}
 }

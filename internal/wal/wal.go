@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"gitlab.com/emperormk01/faze/internal/core"
@@ -52,7 +53,7 @@ type Record struct {
 type WAL struct {
 	mu      sync.Mutex
 	leadMu  sync.Mutex // serializes batch cycles (swap+write+sync) and truncates
-	f       *os.File
+	f       fileHandle
 	path    string
 	size    int64
 	sync    bool            // durability: every append waits for write+fdatasync
@@ -65,10 +66,39 @@ type WAL struct {
 	wake    chan struct{}   // droppable "there is work" signal for the syncer
 	stop    chan struct{}
 	wg      sync.WaitGroup
-	werr    error               // sticky write/sync error, surfaced by Sync/Close
+	werr    error               // sticky write/sync error (transient errors do not stick), surfaced by Sync/Close
 	enc     *encrypt.FileCipher // at-rest encryption; nil = plaintext file
 	hdr     []byte              // this file's encrypted header (rewritten after truncate)
 	encbuf  []byte              // scratch: plaintext record payload before sealing
+}
+
+// fileHandle is the slice of *os.File the log touches; tests wrap it to
+// inject write failures.
+type fileHandle interface {
+	Write([]byte) (int, error)
+	Truncate(int64) error
+	Seek(int64, int) (int64, error)
+	Sync() error
+	ReadAt([]byte, int64) (int, error)
+	Stat() (os.FileInfo, error)
+	Fd() uintptr
+	Close() error
+}
+
+// transientErr reports whether a write or sync error is the kind a
+// retry can clear: the volume filled up, a quota was hit, or the file
+// table ran out. Such errors return to the caller without wedging the
+// log; the next append re-attempts the write. Anything else (I/O
+// faults, corruption) is sticky and fail-stops appends until recovery.
+func transientErr(err error) bool {
+	for _, e := range []error{
+		syscall.ENOSPC, syscall.EDQUOT, syscall.ENFILE, syscall.EMFILE,
+	} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // Encrypted reports whether this WAL file encrypts its records at rest.
@@ -203,6 +233,10 @@ func (w *WAL) cycle() error {
 // queued after its bytes entered buf, so one swap covers every drained
 // request and a reply never claims bytes it did not write. force
 // fdatasyncs even with an empty queue (the inline leader's own demand).
+// A transient error (volume full, quota hit) returns to the batch's
+// waiters without wedging the log: the failed write's partial tail is
+// truncated back and the next append re-attempts it. Any other write or
+// sync error stays sticky (see werr) and fail-stops appends.
 func (w *WAL) doCycle(force bool) error {
 	group := make([]chan error, 0, 8)
 	w.mu.Lock()
@@ -220,12 +254,15 @@ drained:
 	pend := w.buf
 	w.buf = w.spare[:0]
 	w.spare = pend
+	disk := w.size - int64(len(pend)) // file bytes before this cycle's write
 	werr := w.werr
+	var sticky bool
 	w.mu.Unlock()
 
 	if werr == nil && len(pend) > 0 {
 		if _, err := w.f.Write(pend); err != nil {
 			werr = err
+			sticky = !w.recoverTail(disk) || !transientErr(err)
 		}
 	}
 	// Group-commit window: writers are already waiting, so give their
@@ -249,19 +286,22 @@ drained:
 		pend2 := w.buf
 		w.buf = w.spare[:0]
 		w.spare = pend2
+		disk2 := w.size - int64(len(pend2))
 		w.mu.Unlock()
 		if len(pend2) > 0 {
 			if _, err := w.f.Write(pend2); err != nil {
 				werr = err
+				sticky = !w.recoverTail(disk2) || !transientErr(err)
 			}
 		}
 	}
 	if werr == nil && (len(group) > 0 || force) {
 		if err := fdatasync(w.f); err != nil {
 			werr = err
+			sticky = !transientErr(err)
 		}
 	}
-	if werr != nil {
+	if werr != nil && sticky {
 		w.mu.Lock()
 		if w.werr == nil {
 			w.werr = werr
@@ -272,6 +312,22 @@ drained:
 		r <- werr
 	}
 	return werr
+}
+
+// recoverTail restores the file after a failed write: truncate removes
+// the partial record (the torn tail recovery would discard anyway) and
+// size drops the failed batch's bytes. The next write lands on the
+// truncated end (the log opens with O_APPEND), so appends re-issue
+// cleanly. Returns false when the tail cannot be trusted; the caller
+// fail-stops.
+func (w *WAL) recoverTail(disk int64) bool {
+	if err := w.f.Truncate(disk); err != nil {
+		return false
+	}
+	w.mu.Lock()
+	w.size = disk
+	w.mu.Unlock()
+	return true
 }
 
 // commitWait makes the caller's bytes durable (or, with sync off,
