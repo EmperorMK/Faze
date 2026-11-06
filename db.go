@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ type DB struct {
 	seq         atomic.Uint64     // next seq to assign
 	visibleSeq  atomic.Uint64     // highest applied seq; reads see this
 	commitMu    sync.Mutex        // serializes commits and conflict checks
+	applying    atomic.Int64      // commits between sequence claim and apply completion; Recover drains these
 	compactLock sync.Mutex        // serializes compaction runs
 	fileID      atomic.Uint64     // last SST file id issued
 	conflicts   map[string]uint64 // key -> last commit seq
@@ -256,6 +258,89 @@ func (d *DB) Close() error {
 	return firstErr
 }
 
+// Recover rebuilds in-memory state from the write-ahead log and hands
+// the database a fresh log. It is the recovery an Open runs after a
+// crash, runnable while the process stays up: the current WAL is closed
+// (flushing any buffered records), its valid prefix is replayed into a
+// fresh memtable, any torn or corrupted tail is truncated away, and the
+// log reopens clean. Call it to clear a sticky WAL error without
+// restarting the process, or any time the log should be rebuilt.
+//
+// In-flight writes are drained first; writes and flushes are then held
+// for the duration and readers keep seeing the last consistent state.
+// Sequence numbers are left alone, so nothing already written is
+// renumbered. Returns ErrClosed after Close.
+func (d *DB) Recover() error {
+	if d.closed.Load() {
+		return ErrClosed
+	}
+	d.commitMu.Lock()
+	defer d.commitMu.Unlock()
+	// Commits claim their sequence under commitMu and apply outside it;
+	// no new apply can start while the lock is held, so this wait is
+	// bounded by the writers already past their claim.
+	for d.applying.Load() > 0 {
+		runtime.Gosched()
+	}
+	d.flushMu.Lock()
+	defer d.flushMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	// Close the current log first: it flushes buffered records so the
+	// replay below sees them. Its error is expected here (a sticky WAL
+	// error is often the reason Recover was called); the replay, not
+	// the close, decides what survives.
+	_ = d.wal.Close()
+
+	walPath := wal.SegmentPath(d.opts.Dir)
+	recs, good, err := wal.Replay(walPath, d.opts.Encryption)
+	if err != nil {
+		return fmt.Errorf("faze: wal replay: %w", err)
+	}
+	mem := memtable.New()
+	for _, r := range recs {
+		for _, e := range r.Entries {
+			mem.Put(e)
+		}
+	}
+	if good < walSize(walPath) {
+		if err := wal.TruncateTo(walPath, good); err != nil {
+			// Keep the database usable if the log can still be
+			// reopened; the torn tail is cut again on the next
+			// recover or restart.
+			if w, oerr := d.reopenWAL(walPath); oerr == nil {
+				d.wal = w
+			}
+			return fmt.Errorf("faze: wal truncate: %w", err)
+		}
+	}
+	w, err := d.reopenWAL(walPath)
+	if err != nil {
+		return err
+	}
+	d.wal = w
+	d.mem = mem
+	d.logf("recover: %d wal records replayed, tail truncated to %d bytes", len(recs), good)
+	return nil
+}
+
+// reopenWAL opens a fresh log handle with the database's options.
+// Callers hold d.mu and the write/flush barriers.
+func (d *DB) reopenWAL(walPath string) (*wal.WAL, error) {
+	w, err := wal.Open(walPath, !d.opts.NoSync, d.opts.Encryption)
+	if err != nil {
+		return nil, err
+	}
+	if d.opts.GroupCommitDelay > 0 {
+		w.SetGroupCommitDelay(d.opts.GroupCommitDelay)
+	}
+	if d.opts.WALBufferKB > 0 {
+		w.SetFlushThreshold(int64(d.opts.WALBufferKB) << 10)
+	}
+	return w, nil
+}
+
 // nextFileID returns a fresh SST file name (atomic; callable without
 // holding d.mu).
 func (d *DB) nextFileID() string {
@@ -282,6 +367,7 @@ func (d *DB) Put(key, value []byte) error {
 	seq := d.seq.Add(1)
 	d.conflicts[string(key)] = seq
 	d.pruneConflicts()
+	d.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	d.commitMu.Unlock()
 	e := core.Entry{Key: append([]byte(nil), key...), Value: append([]byte(nil), value...), Seq: seq}
 	if len(value) == 0 {
@@ -290,6 +376,7 @@ func (d *DB) Put(key, value []byte) error {
 		e.Kind = core.KindPut
 	}
 	if err := d.commit([]core.Entry{e}, seq); err != nil {
+		d.applying.Add(-1)
 		d.commitMu.Lock()
 		if d.conflicts[string(key)] == seq {
 			delete(d.conflicts, string(key))
@@ -297,6 +384,7 @@ func (d *DB) Put(key, value []byte) error {
 		d.commitMu.Unlock()
 		return err
 	}
+	d.applying.Add(-1)
 	return nil
 }
 

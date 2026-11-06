@@ -372,4 +372,6 @@ Corruption policy, tested by `corrupt_test.go`:
 
 The randomized model test (`model_test.go`) replays 100k operations against a reference map with reopen cycles, deterministic seed, checking gets, scans and full state after recovery.
 
+**Live recovery.** `faze.Recover()` reruns the same recovery while the process stays up: in-flight writes are drained, the log is closed (flushing buffered records), its valid prefix is replayed into a fresh memtable, any torn or corrupted tail is truncated away, and the log reopens clean. Use it to clear a sticky WAL error without restarting the embedding application; sequence numbers are untouched.
+
 Requires Go 1.23+.

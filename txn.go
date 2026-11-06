@@ -221,12 +221,14 @@ func (t *Txn) Commit() error {
 		t.db.conflicts[string(e.Key)] = seq
 	}
 	t.db.pruneConflicts()
+	t.db.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	t.db.commitMu.Unlock()
 
 	// Apply outside the commit lock. d.commit waits for WAL durability,
 	// and concurrent writers waiting together is exactly the group
 	// commit the WAL's write queue exists to batch.
 	if err := t.db.commit(entries, seq); err != nil {
+		t.db.applying.Add(-1)
 		t.db.commitMu.Lock()
 		for _, e := range entries {
 			if t.db.conflicts[string(e.Key)] == seq {
@@ -236,6 +238,7 @@ func (t *Txn) Commit() error {
 		t.db.commitMu.Unlock()
 		return err
 	}
+	t.db.applying.Add(-1)
 	t.mu.Lock()
 	t.done = true
 	t.mu.Unlock()

@@ -40,6 +40,11 @@ plus ARCHITECTURE.md.
   keep the MCP server the sole writer of its data directory.
 - Every scan can be canceled through ScanContext; the merge iterators
   stop mid-scan.
+- `DB.Recover()` reruns crash recovery while the process stays up: it
+  drains in-flight writes, closes the log (flushing buffered records),
+  replays the valid prefix into a fresh memtable, truncates any torn or
+  corrupted tail, and reopens the log clean. Use it to clear a sticky
+  WAL error without restarting the embedding application.
 - Durable writes are the default; NoSync trades durability for speed.
   The corruption policy (clean-prefix WAL replay, ErrCorrupt on bad SSTs)
   is documented and tested — read ARCHITECTURE.md before relying on either.
