@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.0 (2026-11-10)
 - Fixed: `Open` now sweeps orphan `.sst` files the manifest does not reference (truncated outputs of a killed flush or compaction, and retired tables whose unlink was cut short between the manifest commit and the unlink loop) and folds the file-id counter past any id seen on disk, so a store can no longer accumulate unreferenced files across crashes. Compaction's unlink failures are now logged instead of silently discarded.
 
 ## v0.8.0 (2026-11-06)
