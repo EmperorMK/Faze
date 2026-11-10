@@ -118,7 +118,9 @@ func (d *DB) compact(from, take int) {
 	// The file is unlinked; open readers keep serving data (Linux keeps
 	// unlinked-but-open files readable), so we do not close them here.
 	for f := range removed {
-		os.Remove(filepath.Join(d.opts.Dir, f))
+		if err := os.Remove(filepath.Join(d.opts.Dir, f)); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "faze: compaction: remove %s: %v\n", f, err)
+		}
 	}
 	d.maybeCompact()
 }

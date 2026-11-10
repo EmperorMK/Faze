@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -214,6 +216,13 @@ func Open(opts Options) (*DB, error) {
 	d.manifest.Levels = d.levels
 	d.fileID.Store(m.NextFileID)
 
+	// Reclaim the debris of earlier crashes before anything runs: a flush
+	// or compaction the process died in leaves .sst files the manifest
+	// never lists, and a compaction that died between its manifest commit
+	// and the unlink loop in compact() leaves retired tables behind. See
+	// sweepOrphans. Must run before the compaction loop and any reader.
+	d.sweepOrphans()
+
 	d.compactWG.Add(1)
 	go d.compactionLoop()
 	return d, nil
@@ -346,6 +355,76 @@ func (d *DB) reopenWAL(walPath string) (*wal.WAL, error) {
 func (d *DB) nextFileID() string {
 	id := d.fileID.Add(1)
 	return fmt.Sprintf("%08d.sst", id-1)
+}
+
+// sstNameRe matches faze's own SST file names (see nextFileID): a bare
+// numeric id plus the .sst extension. Nothing else in the data dir
+// (MANIFEST, WAL segments, LOCK) ever matches it.
+var sstNameRe = regexp.MustCompile(`^[0-9]+\.sst$`)
+
+// sweepOrphans deletes every .sst file the manifest does not reference.
+// Unreferenced tables are unreachable by construction: MANIFEST is the
+// single source of truth, and a file is only listed after it is fully
+// written and synced. The orphans come from two kill windows: a flush or
+// compaction whose output was never committed (truncated mid-write), and
+// a compaction that died between its manifest commit and the unlink loop
+// in compact(). Sweeping at Open() is safe: the exclusive LOCK is held,
+// so no second process is writing, and no reader is open yet, so no mmap
+// can pin a file being deleted.
+func (d *DB) sweepOrphans() {
+	live := make(map[string]bool)
+	for _, files := range d.levels {
+		for _, f := range files {
+			live[f] = true
+		}
+	}
+	entries, err := os.ReadDir(d.opts.Dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "faze: orphan sweep: read dir: %v\n", err)
+		return
+	}
+	var (
+		removed   int
+		reclaimed int64
+		maxID     uint64
+	)
+	for _, e := range entries {
+		name := e.Name()
+		if !sstNameRe.MatchString(name) {
+			continue
+		}
+		if id, perr := strconv.ParseUint(strings.TrimSuffix(name, ".sst"), 10, 64); perr == nil && id > maxID {
+			maxID = id
+		}
+		if live[name] {
+			continue
+		}
+		var size int64
+		if info, ierr := e.Info(); ierr == nil {
+			size = info.Size()
+		}
+		if rerr := os.Remove(filepath.Join(d.opts.Dir, name)); rerr != nil {
+			fmt.Fprintf(os.Stderr, "faze: orphan sweep: remove %s: %v\n", name, rerr)
+			continue
+		}
+		removed++
+		reclaimed += size
+		if os.Getenv("FAZE_TRACE") != "" {
+			fmt.Fprintf(os.Stderr, "faze: orphan sweep: removed %s (%d bytes)\n", name, size)
+		}
+	}
+	if removed > 0 {
+		fmt.Fprintf(os.Stderr, "faze: orphan sweep: removed %d file(s), %d MiB reclaimed\n", removed, reclaimed>>20)
+		if serr := syncDir(d.opts.Dir); serr != nil {
+			fmt.Fprintf(os.Stderr, "faze: orphan sweep: sync dir: %v\n", serr)
+		}
+	}
+	// A killed flush can leave an orphan whose id is at or past
+	// NextFileID: the counter lived in RAM and died with it. Fold the id
+	// space forward so a new table can never reuse a name still on disk.
+	if maxID+1 > d.manifest.NextFileID {
+		d.fileID.Store(maxID + 1)
+	}
 }
 
 // Put stores a value (auto-committed transaction).

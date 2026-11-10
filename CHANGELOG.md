@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Fixed: `Open` now sweeps orphan `.sst` files the manifest does not reference (truncated outputs of a killed flush or compaction, and retired tables whose unlink was cut short between the manifest commit and the unlink loop) and folds the file-id counter past any id seen on disk, so a store can no longer accumulate unreferenced files across crashes. Compaction's unlink failures are now logged instead of silently discarded.
+
 ## v0.8.0 (2026-11-06)
 - Added `DB.Recover()`: rerun crash recovery while the process stays up. It drains in-flight writes, closes the log (flushing buffered records), replays the valid prefix into a fresh memtable, truncates any torn or corrupted tail, and reopens the log clean, so a sticky WAL error (the fail-stop class) can be cleared without restarting the embedding process. Sequence numbers are untouched; readers keep the last consistent state while it runs.
 - Added a public Go API: the engine now lives in `package faze` at the module root (`gitlab.com/emperormk01/faze`), the industry-standard layout (pebble, bbolt, badger). `internal/db` is gone; importers switch the import path to the module root and `db.` to `faze.` with an unchanged API surface. The at-rest encryption config is public as `faze.EncryptionConfig` / `faze.NewEncryptionConfig`.
