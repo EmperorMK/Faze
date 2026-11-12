@@ -9,7 +9,7 @@ On the same box it reads 4x faster than pebble, holds ~300k async writes per sec
 - **Write-ahead log with a group-commit write queue.** Commits encode into a shared buffer; a batching worker writes them together and issues one `fdatasync` for the whole batch. Concurrent durable writers arriving inside a configurable window share a single fsync instead of paying for one each.
 - **Memtable + tiered SSTables.** Memtable flushes to level-0 SST files; compaction merges overlapping runs level by level and never drops a live key.
 - **Bloom filters on every SST** (v3 format). Point reads skip files that cannot hold the key before opening them.
-- **Fast read path.** SST blocks are read through `mmap` (zero copy) and entry decoding reuses pooled buffers instead of allocating per key. L0 lookups no longer sort files per get; deeper levels use range and bloom skips.
+- **Fast read path.** SST blocks are pread into a bounded per-reader cache (`Options.ReaderCacheBytes`, default 4 MiB), so an open reader pins a few MB instead of its file's size; entry decoding reuses pooled buffers instead of allocating per key. L0 lookups no longer sort files per get; deeper levels use range and bloom skips.
 - **Crash recovery with a defined corruption policy.** The WAL is checksummed (CRC32) and replayed as a clean prefix; an unreadable tail (torn write or garbage) is truncated away on open and the recovery is logged. A corrupt table never lies: reads that touch it fail loudly with `ErrCorrupt` instead of reporting a miss.
 - **Error taxonomy.** Sentinel errors (`ErrNotFound`, `ErrConflict`, `ErrClosed`, `ErrLocked`, `ErrCorrupt`) wrap through every layer, so callers branch with `errors.Is`.
 - **Bounded write buffering.** Pending unwritten WAL bytes are capped (32 MiB, or twice the buffered-mode threshold); a writer that hits the cap drains the queue itself instead of growing memory without bound.
@@ -18,6 +18,7 @@ On the same box it reads 4x faster than pebble, holds ~300k async writes per sec
 - **Snapshots and backup/restore.** Consistent point-in-time reads; single-file backup and restore.
 - **File locking.** One process at a time holds the data directory.
 - **At-rest encryption.** Every file the engine writes (WAL, SSTables, manifest) is sealed with AES-256-GCM under a per-file random data key wrapped by your master key. The key never touches disk; a database opened without it is refused loudly. Costs ~6µs of CPU per write; reads are unchanged (see "Encryption at rest").
+- **Streams.** For append-heavy workloads (session logs, event feeds) every turn is its own record and the engine reclaims old turns itself: `Append`/`ReadTurns`/`SetHead`/`Head`/`DeleteStream`, with engine-side retention (200 turns, 30-day age cap by default) and heads that never expire. See "Streams" below.
 - **Query layer.** Declare a typed schema; compile predicates into a plan that runs as engine primitives. Full-key lookups run at raw `Get` speed, range predicates become bounded scans over the LSM's sorted order (which is itself the index), and residual filters apply in Go with no reflection.
 
 ## Quick start
@@ -69,6 +70,29 @@ output on stdout for agents and scripts. Byte fields are strings when
 valid UTF-8, base64 `<field>_b64` fields otherwise. Exit codes: 0
 success, 1 error, `get` on a missing key, or failed verify, 2 usage.
 
+## Streams
+
+For workloads that rewrite a whole record on every turn (a chat session, an
+event log), rewriting the whole blob each time pays for the whole history
+every turn. Streams make the right shape the only shape: each turn is its own
+record, the current state is one small record, and the engine reclaims old
+turns itself.
+
+```go
+d.Append([]byte("sess\x00user1"), turn)          // one turn record
+d.SetHead([]byte("sess\x00user1"), summary)      // small current-state record
+h, _ := d.Head([]byte("sess\x00user1"))
+turns, _ := d.ReadTurns([]byte("sess\x00user1"), 50) // newest 50, oldest first
+d.DeleteStream([]byte("sess\x00user1"))          // head and turns together
+```
+
+Retention is engine-side and on by default: `Options.StreamTurns` (default
+200) caps turns per stream, `Options.StreamMaxAge` (default 30 days) expires
+old ones, heads never expire. Old turns are reclaimed by the same sweeper and
+compaction that reclaim ordinary deletions, so nothing accumulates on disk.
+The recipe in the benchmarks below ran 400 turns with a 150-turn cap and kept
+the directory at a steady ~0.6 MB against ~0.3 MB of live data.
+
 ## Performance
 
 Measured on a 2-core Intel Xeon @ 2.20GHz (Go 1.23, ext4-backed overlay fs). Durable numbers are honest about the disk: raw `fdatasync` on this filesystem costs ~2.5ms, and every durable engine pays it.
@@ -99,6 +123,24 @@ Reading it honestly:
 - faze wins point reads outright: 2.5x faster than bbolt and 4x faster than pebble on this box, with the same per-op band as its own micro-benchmarks (~2 µs/op).
 - the full-scan number favors engines that walk a cursor in place: bbolt's 8.4ms and pebble's 85ms build nothing, while faze's Scan materializes the range as a slice, so part of its 144ms is allocation.
 - async writes run ~37x faster than bbolt's and within 20% of pebble's. Two things bought that: the WAL coalesces async flushes (it wakes its writer on buffer size, not on every append) and the single-key put path skips transaction bookkeeping while keeping conflict detection. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
+
+### Memory footprint
+
+The session growth recipe (`FAZE_GROWTH_BENCH=1 go test -run TestSessionGrowth`)
+saves a Ceraa-shaped ~17 MB session record every turn and watches RSS, heap and
+disk for 200 turns. Same box, same recipe, same engine build for the last two
+rows; the first row is the engine before the memory work:
+
+| shape | peak rss | rss after 200 turns | notes |
+|---|---|---|---|
+| whole-record rewrite, before this work | 462 MB (oscillated 342–462) | 462 MB | RSS never came down between flushes |
+| whole-record rewrite, current engine | 313 MB | 85 MB | freed spans returned to the OS; ~7% more SST bytes/turn |
+| faze streams (`Append` + head), same engine | 29 MB | 29 MB | 400-turn variant, 150-turn cap, dir ~0.6 MB steady vs ~0.3 MB live |
+
+The gap between row 2 and row 3 is the record shape, not engine tuning: a
+turn-record stream never holds the whole history, so it peaks at a fraction of
+the rewrite. The recipe is gated behind `FAZE_GROWTH_BENCH=1` and never runs
+in CI.
 
 ## Query layer
 
