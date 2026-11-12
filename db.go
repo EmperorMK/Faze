@@ -73,6 +73,13 @@ type Options struct {
 	// run back to back, so an L0 storm drains down the levels instead
 	// of moving one level per nudge.
 	MaxCompactionPasses int
+	// ReturnMemoryBytes: once this many bytes have been flushed since
+	// the last hand-back, faze returns freed heap spans to the OS (a
+	// GC + scavenge after the flush completes). The Go runtime holds
+	// freed memory for reuse by default, so a burst of big values
+	// otherwise parks resident memory at its high-water mark. 0 means
+	// the default (64 MiB); a negative value disables the hand-back.
+	ReturnMemoryBytes int64
 }
 
 func (o *Options) fill() {
@@ -96,6 +103,9 @@ func (o *Options) fill() {
 	}
 	if o.RetentionInterval <= 0 {
 		o.RetentionInterval = 5 * time.Minute
+	}
+	if o.ReturnMemoryBytes == 0 {
+		o.ReturnMemoryBytes = 64 << 20
 	}
 	if o.MaxBatchEntries <= 0 {
 		o.MaxBatchEntries = 10000
@@ -124,6 +134,9 @@ type DB struct {
 	mu       sync.RWMutex // guards mem, imms, levels, readers
 	mem      *memtable.Memtable
 	imms     []*memtable.Memtable // rotated, waiting to flush (newest first)
+
+	returnMemory int64  // flush bytes between OS hand-backs; 0 = disabled
+	flushedSince int64  // bytes flushed since the last hand-back (flushMu)
 	levels   [][]string           // file names per level (levels[0] = L0)
 	readers  map[string]*readerEntry
 	enc      *encrypt.Config // at-rest encryption; nil = plaintext
@@ -178,6 +191,10 @@ func Open(opts Options) (*DB, error) {
 		compactStop: make(chan struct{}),
 		sweepStop:   make(chan struct{}),
 	}
+	if opts.ReturnMemoryBytes < 0 {
+		opts.ReturnMemoryBytes = 0 // negative = disabled
+	}
+	d.returnMemory = opts.ReturnMemoryBytes
 	// Exclusive lock on the data directory: a second process opening the
 	// same dir is refused instead of corrupting it (boltdb discipline).
 	lf, err := os.OpenFile(filepath.Join(opts.Dir, "LOCK"), os.O_CREATE|os.O_RDWR, 0o644)
