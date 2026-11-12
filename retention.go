@@ -70,6 +70,7 @@ func (d *DB) retentionLoop() {
 					d.logf("streams: %v", err)
 				}
 			}
+			d.retryVlogDeletes()
 			d.maybeCompact()
 		}
 	}

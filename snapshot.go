@@ -10,6 +10,7 @@ import (
 
 	"gitlab.com/emperormk01/faze/internal/core"
 	"gitlab.com/emperormk01/faze/internal/memtable"
+	"gitlab.com/emperormk01/faze/internal/vlog"
 )
 
 // Snapshot pins a read view at a fixed sequence number. Hold it while
@@ -133,7 +134,33 @@ func (d *DB) Backup(dstDir string) error {
 		src.Close()
 		dst.Close()
 	}
+	// Value log files ride along byte for byte; the backup manifest
+	// carries the reference counts so a restore knows what is live.
+	if d.vlog != nil {
+		for fid := range d.vlog.Files() {
+			name := vlog.FileName(fid)
+			src, err := os.Open(filepath.Join(d.opts.Dir, name))
+			if err != nil {
+				return err
+			}
+			dst, err := os.Create(filepath.Join(dstDir, name))
+			if err != nil {
+				src.Close()
+				return err
+			}
+			if _, err := io.Copy(dst, src); err != nil {
+				src.Close()
+				dst.Close()
+				return err
+			}
+			src.Close()
+			dst.Close()
+		}
+	}
 	bm := &manifest{Version: 1, NextFileID: 0, Levels: lvCopy, MaxSeq: maxSeq}
+	if d.vlog != nil {
+		bm.VlogLive = d.manifestVlogLive()
+	}
 	// The backup carries the same encryption as the source: its SST/WAL
 	// files are byte copies, so its manifest must be readable under the
 	// same key (plaintext when the source is plaintext).
@@ -167,7 +194,7 @@ func Restore(backupDir, dbDir string, opts Options) (*DB, error) {
 }
 
 // getEntryBelow resolves a key across SST levels only (no memtables).
-func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool) {
+func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	var releases []func()
@@ -181,7 +208,8 @@ func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool) {
 		}
 		releases = append(releases, release)
 		if e, ok, _ := r.Get(key, at); ok {
-			return copyEntry(e), true // owned bytes; the borrow dies here
+			de, derr := d.derefVLog(copyEntry(e))
+			return de, true, derr // owned bytes; the borrow dies here
 		}
 	}
 	for lv := 1; lv < len(d.levels); lv++ {
@@ -192,11 +220,12 @@ func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool) {
 			}
 			releases = append(releases, release)
 			if e, ok, _ := r.Get(key, at); ok {
-				return copyEntry(e), true // owned bytes; the borrow dies here
+				de, derr := d.derefVLog(copyEntry(e))
+				return de, true, derr // owned bytes; the borrow dies here
 			}
 		}
 	}
-	return core.Entry{}, false
+	return core.Entry{}, false, nil
 }
 
 func sortFilesDesc(files []string) {

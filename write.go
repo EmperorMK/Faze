@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"time"
 
 	"gitlab.com/emperormk01/faze/internal/core"
@@ -21,6 +22,7 @@ import (
 func (d *DB) commit(entries []core.Entry, seq uint64) error {
 	rec := wal.Record{Seq: seq}
 	now := time.Now().UnixNano()
+	var ptrs []core.VLogPtr
 	for _, e := range entries {
 		if e.WriteTime == 0 {
 			e.WriteTime = now // v4: stamp write time at commit
@@ -28,6 +30,22 @@ func (d *DB) commit(entries []core.Entry, seq uint64) error {
 		if e.Kind == core.KindTomb {
 			d.tombCount.Add(1)
 			d.tombBytes.Add(int64(len(e.Key) + len(e.Value)))
+		}
+		if e.Kind == core.KindPut && d.vlog != nil && int64(len(e.Value)) >= d.opts.ValueLogThreshold {
+			// Separate the value: the bytes go to the value log
+			// (written and synced) and the record carries a 16-byte
+			// pointer. The caller's entry is left untouched, and the
+			// memtable never holds the bytes.
+			p, err := d.vlog.Append(e.Value)
+			if err != nil {
+				return fmt.Errorf("faze: vlog append: %w", err)
+			}
+			ne := e
+			ne.Value = core.EncodeVPtr(p)
+			ne.Kind = core.KindVPut
+			ptrs = append(ptrs, p)
+			rec.Entries = append(rec.Entries, ne)
+			continue
 		}
 		rec.Entries = append(rec.Entries, e)
 	}
@@ -38,12 +56,24 @@ func (d *DB) commit(entries []core.Entry, seq uint64) error {
 	for _, e := range rec.Entries {
 		d.mem.Put(e)
 	}
+	for _, p := range ptrs {
+		if d.vlogLive == nil {
+			d.vlogLive = make(map[uint32]int64)
+		}
+		d.vlogLive[p.FID] += int64(p.Len)
+		d.memVlogRef += int64(p.Len)
+	}
 	var rotated bool
-	if d.mem.SizeBytes() >= d.opts.MemTableSize {
+	if d.mem.SizeBytes() >= d.opts.MemTableSize || d.memVlogRef >= d.opts.MemTableSize {
 		// Rotate under the write lock: the full memtable becomes
-		// immutable and a fresh one takes new writes.
+		// immutable and a fresh one takes new writes. The vlog-ref
+		// count rotates with it: those references now belong to the
+		// immutable memtable awaiting flush, and a memtable holding
+		// only pointers must still rotate on schedule so obsolete
+		// values are reclaimed.
 		d.imms = append([]*memtable.Memtable{d.mem}, d.imms...)
 		d.mem = memtable.New()
+		d.memVlogRef = 0
 		rotated = true
 	}
 	d.mu.Unlock()
@@ -178,7 +208,23 @@ func (d *DB) saveManifestLocked() error {
 	if s := d.visibleSeq.Load(); s > d.manifest.MaxSeq {
 		d.manifest.MaxSeq = s
 	}
+	if d.vlog != nil {
+		d.manifest.VlogLive = d.manifestVlogLive()
+	}
 	return writeManifest(d.opts.Dir, d.manifest, d.enc)
+}
+
+// manifestVlogLive copies the live reference counts into the manifest's
+// decimal-keyed form. Callers hold d.mu (every manifest save does).
+func (d *DB) manifestVlogLive() map[string]int64 {
+	if d.vlogLive == nil {
+		return nil
+	}
+	out := make(map[string]int64, len(d.vlogLive))
+	for fid, live := range d.vlogLive {
+		out[strconv.FormatUint(uint64(fid), 10)] = live
+	}
+	return out
 }
 
 // maybeCompact nudges the background compaction worker.

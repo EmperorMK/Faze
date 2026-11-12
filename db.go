@@ -21,6 +21,7 @@ import (
 	"gitlab.com/emperormk01/faze/internal/encrypt"
 	"gitlab.com/emperormk01/faze/internal/memtable"
 	"gitlab.com/emperormk01/faze/internal/sst"
+	"gitlab.com/emperormk01/faze/internal/vlog"
 	"gitlab.com/emperormk01/faze/internal/wal"
 )
 
@@ -93,6 +94,15 @@ type Options struct {
 	// otherwise parks resident memory at its high-water mark. 0 means
 	// the default (64 MiB); a negative value disables the hand-back.
 	ReturnMemoryBytes int64
+	// ValueLogThreshold: values of this many bytes or more are written
+	// to the value log (an append-only file beside the LSM tree) and
+	// the memtable and SSTables carry a 16-byte pointer instead of the
+	// bytes, so a huge value never parks in heap memory. Reads take
+	// one extra pread. The setting must stay consistent across opens
+	// of the same store: a store holding value-log records needs the
+	// log present to read them. 0 means the default (4 MiB); a
+	// negative value disables the log entirely.
+	ValueLogThreshold int64
 }
 
 func (o *Options) fill() {
@@ -125,6 +135,9 @@ func (o *Options) fill() {
 	}
 	if o.ReturnMemoryBytes == 0 {
 		o.ReturnMemoryBytes = 64 << 20
+	}
+	if o.ValueLogThreshold == 0 {
+		o.ValueLogThreshold = 4 << 20
 	}
 	if o.MaxBatchEntries <= 0 {
 		o.MaxBatchEntries = 10000
@@ -181,6 +194,9 @@ type DB struct {
 	sweepStop   chan struct{}
 	sweepWG     sync.WaitGroup
 	streamSeen  atomic.Bool // this store holds (or once held) stream records
+	vlog        *vlog.Log        // value log; nil when the threshold is negative
+	vlogLive    map[uint32]int64 // referenced vlog bytes per file id (d.mu)
+	memVlogRef  int64            // vlog bytes referenced by the live memtable (d.mu)
 	flushMu     sync.Mutex
 	compactCh   chan struct{}
 	compactStop chan struct{}
@@ -242,6 +258,24 @@ func Open(opts Options) (*DB, error) {
 	}
 	d.lockFile = lf
 
+	// Value log: opened whenever the threshold separates values, or the
+	// store already holds value-log files (a store written with the log
+	// must always find it, whatever this open's threshold says).
+	vlogThresholdOn := opts.ValueLogThreshold > 0
+	if vlogThresholdOn || dirHasVlogFiles(opts.Dir) {
+		vl, err := vlog.Open(opts.Dir, opts.Encryption)
+		if err != nil {
+			return nil, fmt.Errorf("faze: vlog: %w", err)
+		}
+		d.vlog = vl
+		d.vlogLive = make(map[uint32]int64, len(m.VlogLive))
+		for k, live := range m.VlogLive {
+			if fid, perr := strconv.ParseUint(k, 10, 32); perr == nil {
+				d.vlogLive[uint32(fid)] = live
+			}
+		}
+	}
+
 	// Verify every listed SST exists (missing file = corrupted manifest).
 	for lv, files := range d.levels {
 		for _, f := range files {
@@ -261,6 +295,14 @@ func Open(opts Options) (*DB, error) {
 	maxSeq := m.MaxSeq
 	for _, r := range recs {
 		for _, e := range r.Entries {
+			if e.Kind == core.KindVPut && len(e.Value) == 16 {
+				p := core.ParseVPtr(e.Value)
+				if d.vlogLive == nil {
+					d.vlogLive = make(map[uint32]int64)
+				}
+				d.vlogLive[p.FID] += int64(p.Len)
+				d.memVlogRef += int64(p.Len)
+			}
 			d.mem.Put(e)
 		}
 		if r.Seq > maxSeq {
@@ -311,6 +353,22 @@ func Open(opts Options) (*DB, error) {
 	return d, nil
 }
 
+// dirHasVlogFiles reports whether the directory holds any value-log
+// file (a store written with the log must find it on the next open).
+func dirHasVlogFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "vlog-") && strings.HasSuffix(name, ".log") {
+			return true
+		}
+	}
+	return false
+}
+
 func walSize(path string) int64 {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -350,6 +408,9 @@ func (d *DB) Close() error {
 	}
 	if err := d.wal.Close(); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if d.vlog != nil {
+		d.vlog.Close()
 	}
 	return firstErr
 }
@@ -579,6 +640,94 @@ func (d *DB) Get(key []byte) ([]byte, error) {
 	return e.Value, nil
 }
 
+// derefVLog materializes a value-log pointer into owned bytes. It runs
+// on every read-path return of a found entry, under d.mu: compaction
+// must not delete a drained log file mid-read.
+func (d *DB) derefVLog(e core.Entry) (core.Entry, error) {
+	if e.Kind != core.KindVPut {
+		return e, nil
+	}
+	if len(e.Value) != 16 || d.vlog == nil {
+		return e, fmt.Errorf("faze: value-log record for %q: %w", e.Key, core.ErrCorrupt)
+	}
+	v, err := d.vlog.Read(core.ParseVPtr(e.Value))
+	if err != nil {
+		return e, err
+	}
+	e.Value = v
+	e.Kind = core.KindPut // the pointer is gone; this is an ordinary put now
+	return e, nil
+}
+
+// dropVLogRef records that a compaction dropped a value-log reference
+// and deletes the file when nothing references it anymore. The active
+// append file is never deleted; deletion of a file with an in-flight
+// read is retried by the sweeper (the log tracks the borrows).
+func (d *DB) dropVLogRef(p core.VLogPtr) {
+	d.mu.Lock()
+	if d.vlogLive == nil {
+		d.mu.Unlock()
+		return
+	}
+	live, ok := d.vlogLive[p.FID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	live -= int64(p.Len)
+	if live > 0 {
+		d.vlogLive[p.FID] = live
+		d.mu.Unlock()
+		return
+	}
+	active := uint32(0)
+	if d.vlog != nil {
+		active = d.vlog.Active()
+	}
+	if p.FID == active {
+		d.vlogLive[p.FID] = 0
+		d.mu.Unlock()
+		return
+	}
+	delete(d.vlogLive, p.FID)
+	d.mu.Unlock()
+	if d.vlog == nil {
+		return
+	}
+	if err := d.vlog.Delete(p.FID); err != nil {
+		// Keep a zero count: the sweeper retries drained files (an
+		// in-flight read borrows the file; vlog.ErrBusy marks it).
+		fmt.Fprintf(os.Stderr, "faze: vlog delete %d: %v\n", p.FID, err)
+		d.mu.Lock()
+		d.vlogLive[p.FID] = 0
+		d.mu.Unlock()
+	}
+}
+
+// dropVLogRefEntry drops the value-log reference an entry holds, if it
+// holds one. Tombstones and inline values are no-ops.
+func (d *DB) dropVLogRefEntry(e core.Entry) {
+	if e.Kind == core.KindVPut && len(e.Value) == 16 {
+		d.dropVLogRef(core.ParseVPtr(e.Value))
+	}
+}
+
+// retryVlogDeletes retries drained files whose deletion an in-flight
+// read once deferred. Called on the sweeper's tick.
+func (d *DB) retryVlogDeletes() {
+	d.mu.RLock()
+	fids := make([]uint32, 0, len(d.vlogLive))
+	for fid, live := range d.vlogLive {
+		if live == 0 {
+			fids = append(fids, fid)
+		}
+	}
+	d.mu.RUnlock()
+	for _, fid := range fids {
+		d.dropVLogRef(core.VLogPtr{FID: fid})
+	}
+}
+
 // getEntry resolves key at snapshot seq across memtable, immutable
 // memtables and levels (newest source wins). Read errors from storage
 // (a corrupt table, an unopenable file) are returned, never silently
@@ -600,14 +749,16 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 		if e.IsTomb() {
 			return core.Entry{}, false, nil
 		}
-		return e, true, nil
+		de, err := d.derefVLog(e)
+		return de, true, err
 	}
 	for _, m := range d.imms {
 		if e, ok := m.Get(key, at); ok {
 			if e.IsTomb() {
 				return core.Entry{}, false, nil
 			}
-			return e, true, nil
+			de, err := d.derefVLog(e)
+			return de, true, err
 		}
 	}
 	var releases []func()
@@ -625,7 +776,8 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 		} else if ok {
 			// SST entries subslice into the mmap; the borrow dies at
 			// this return, so hand back owned bytes.
-			return copyEntry(e), true, nil
+			de, derr := d.derefVLog(copyEntry(e))
+			return de, true, derr
 		}
 	}
 	// Deeper levels: files do not overlap; range + bloom filters skip
@@ -651,7 +803,8 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 			if e, ok, err := r.Get(key, at); err != nil {
 				return core.Entry{}, false, err
 			} else if ok {
-				return copyEntry(e), true, nil // owned bytes; see above
+				de, derr := d.derefVLog(copyEntry(e))
+			return de, true, derr // owned bytes; see above
 			}
 		}
 	}
@@ -823,6 +976,13 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 		if e.IsTomb() {
 			continue
 		}
+		if e.Kind == core.KindVPut {
+			de, err := d.derefVLog(e)
+			if err != nil {
+				return nil, err
+			}
+			e = de
+		}
 		// Iterator buffers are reused; copy what we keep.
 		out = append(out, core.Entry{
 			Key:   append([]byte(nil), e.Key...),
@@ -845,6 +1005,8 @@ type Stats struct {
 	OldestSnapshotSeq uint64 // read point holding back version GC
 	Tombstones        int64  // live tombstones (written minus reclaimed)
 	TombstoneBytes    int64  // their approximate bytes
+	VlogFiles         int    // value log files on disk
+	VlogBytes         int64  // value log bytes on disk
 }
 
 // LevelStat describes one level.
@@ -862,6 +1024,13 @@ func (d *DB) Stats() Stats {
 		VisibleSeq: d.visibleSeq.Load(), L0Files: len(d.levels[0]),
 		OldestSnapshotSeq: d.minActiveSeq(),
 		Tombstones:        d.tombCount.Load(), TombstoneBytes: d.tombBytes.Load()}
+	if d.vlog != nil {
+		files := d.vlog.Files()
+		s.VlogFiles = len(files)
+		for _, sz := range files {
+			s.VlogBytes += sz
+		}
+	}
 	if d.levels[0] != nil && len(d.levels[0]) >= d.opts.L0Trigger {
 		s.CompactPending++
 	}

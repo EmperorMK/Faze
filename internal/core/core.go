@@ -1,12 +1,21 @@
 // Package core defines the shared types used across the storage engine.
 package core
 
-import "fmt"
+import (
+	"encoding/binary"
+	"fmt"
+)
 
 // Kind of an entry: a normal put or a deletion marker (tombstone).
 const (
-	KindPut  byte = 1
-	KindTomb byte = 2
+	KindPut   byte = 1
+	KindTomb  byte = 2
+	// KindVPut is a put whose value lives in the value log: Value
+	// carries the 16-byte pointer (core.VLogPtr), never user data. The
+	// engine writes KindVPut only when Options.ValueLogThreshold
+	// separates a value; entries decoded from pre-vlog files are never
+	// KindVPut.
+	KindVPut byte = 3
 )
 
 // Entry is one versioned key/value record.
@@ -21,6 +30,33 @@ type Entry struct {
 	// Zero means unknown: entries read from pre-v4 SST or WAL files
 	// have no recorded time and are never age-expired.
 	WriteTime int64
+}
+
+// VLogPtr locates a value in the value log: file id, payload offset in
+// that file, and the plaintext value length.
+type VLogPtr struct {
+	FID uint32
+	Off uint64
+	Len uint32
+}
+
+// EncodeVPtr packs a pointer into the 16-byte envelope a KindVPut entry
+// carries in Value.
+func EncodeVPtr(p VLogPtr) []byte {
+	b := make([]byte, 16)
+	binary.LittleEndian.PutUint32(b[0:4], p.FID)
+	binary.LittleEndian.PutUint64(b[4:12], p.Off)
+	binary.LittleEndian.PutUint32(b[12:16], p.Len)
+	return b
+}
+
+// ParseVPtr unpacks the envelope. The caller checks len(v) == 16.
+func ParseVPtr(v []byte) VLogPtr {
+	return VLogPtr{
+		FID: binary.LittleEndian.Uint32(v[0:4]),
+		Off: binary.LittleEndian.Uint64(v[4:12]),
+		Len: binary.LittleEndian.Uint32(v[12:16]),
+	}
 }
 
 // Kind returns the entry kind as a string for debugging.

@@ -11,6 +11,7 @@ faze is a small database engine: an app hands it facts ("remember this"), and fa
 - **The receipt is written first.** Before faze touches its main storage, it writes the change to a log on disk (the "write-ahead log") and waits for the disk to confirm. Only then does it say "saved". If the machine loses power a millisecond later, the receipt still exists, so the change survives.
 - **A crowd of savers shares one trip to disk.** When several things save at once, faze groups their receipts into a single disk sync instead of queuing one trip per saver. Eight writers waiting together pay almost the same wait as one.
 - **New data starts in a pocket notebook.** Fresh changes land in a small in-memory notebook that's very fast to write. When it fills, faze copies it out as an immutable, sorted file on disk. Newest always wins: if the same key was saved twice, the later save is the one you read back.
+- **Huge values live in their own drawer.** When an app saves something very large, faze writes the bytes once into a separate append-only file and keeps only a tiny pointer in its notebook and index. A rewritten big record no longer means pushing megabytes through memory and the index; reading it back takes one extra step.
 
 ## How a read works
 

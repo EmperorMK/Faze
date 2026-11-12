@@ -208,6 +208,14 @@ func (it *Iterator) fetch() bool {
 			continue
 		}
 		ee := e
+		if ee.Kind == core.KindVPut {
+			de, derr := it.db.derefVLog(ee)
+			if derr != nil {
+				it.err = derr
+				return false
+			}
+			ee = de
+		}
 		it.pend = &ee
 		return true
 	}

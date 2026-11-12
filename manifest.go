@@ -22,6 +22,10 @@ type manifest struct {
 	NextFileID uint64     `json:"next_file_id"`
 	Levels     [][]string `json:"levels"`  // levels[0] = L0 (overlapping), levels[n] = Ln
 	MaxSeq     uint64     `json:"max_seq"` // highest seq flushed or replayed
+	// VlogLive tracks referenced value-log bytes per file id (decimal
+	// string key). Optional: manifests written before the value log
+	// lack it. Refreshed at every manifest save.
+	VlogLive map[string]int64 `json:"vlog_live,omitempty"`
 }
 
 const manifestName = "MANIFEST"

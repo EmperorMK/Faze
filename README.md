@@ -135,11 +135,16 @@ rows; the first row is the engine before the memory work:
 |---|---|---|---|
 | whole-record rewrite, before this work | 462 MB (oscillated 342–462) | 462 MB | RSS never came down between flushes |
 | whole-record rewrite, current engine | 313 MB | 85 MB | freed spans returned to the OS; ~7% more SST bytes/turn |
+| whole-record rewrite + value log (4 MiB threshold) | 130 MB | 130 MB | values live in the log, not the index: heap peak 35 MB, GC pauses 585 -> 134 ms, wall 34 -> 21 s |
 | faze streams (`Append` + head), same engine | 29 MB | 29 MB | 400-turn variant, 150-turn cap, dir ~0.6 MB steady vs ~0.3 MB live |
 
 The gap between row 2 and row 3 is the record shape, not engine tuning: a
 turn-record stream never holds the whole history, so it peaks at a fraction of
-the rewrite. The recipe is gated behind `FAZE_GROWTH_BENCH=1` and never runs
+the rewrite. The value log (`Options.ValueLogThreshold`, default 4 MiB) takes
+the whole-record shape down another notch without changing the app: big values
+are written once to an append-only log beside the LSM tree and the memtable and
+SSTables carry a 16-byte pointer, so neither the heap nor the index ever holds
+the bytes. The recipe is gated behind `FAZE_GROWTH_BENCH=1` and never runs
 in CI.
 
 ## Query layer

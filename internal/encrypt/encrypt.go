@@ -51,6 +51,7 @@ const (
 // File scopes bound a DEK to the kind of file it encrypts. A DEK from a
 // WAL header cannot unwrap into an SST context or vice versa.
 const (
+	ScopeVLog     = "faze/vlog/v1"
 	ScopeWAL      = "faze/wal/v1"
 	ScopeSST      = "faze/sst/v1"
 	ScopeManifest = "faze/manifest/v1"

@@ -98,10 +98,10 @@ func (t *Txn) Get(key []byte) ([]byte, error) {
 	}
 	t.db.mu.RUnlock()
 	if !found {
-		var err error
-		e, found = t.db.getEntryBelow(key, t.readSeq)
-		if found {
-			_ = err
+		var derr error
+		e, found, derr = t.db.getEntryBelow(key, t.readSeq)
+		if derr != nil {
+			return nil, derr
 		}
 	}
 	t.mu.Lock()

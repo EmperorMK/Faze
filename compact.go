@@ -318,6 +318,7 @@ func (d *DB) mergeInto(target int, readers []*sst.Reader, minSnap uint64, bottom
 				// reclaimed.
 				d.tombCount.Add(-1)
 				d.tombBytes.Add(-int64(len(e.Key) + len(e.Value)))
+				d.dropVLogRefEntry(e)
 				dropRest = true
 				continue
 			}
@@ -326,6 +327,7 @@ func (d *DB) mergeInto(target int, readers []*sst.Reader, minSnap uint64, bottom
 				// for this key, so drop it and every older version. The
 				// sweeper usually tombstones these first; this catches
 				// the ones it has not reached yet.
+				d.dropVLogRefEntry(e)
 				dropRest = true
 				continue
 			}
@@ -336,6 +338,7 @@ func (d *DB) mergeInto(target int, readers []*sst.Reader, minSnap uint64, bottom
 					d.tombCount.Add(-1)
 					d.tombBytes.Add(-int64(len(e.Key) + len(e.Value)))
 				}
+				d.dropVLogRefEntry(e)
 				dropRest = true
 				continue
 			}
