@@ -214,3 +214,65 @@ func TestTransientClassification(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamLargeRecord drives the streamed write path (records whose
+// payload reaches walStreamThreshold bypass the pending buffer): the
+// record must round-trip through Replay byte-identical, keep sequence
+// order with buffered records around it, and leave the size
+// accounting exact.
+func TestStreamLargeRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, err := Open(path, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, 6<<20)
+	for i := range big {
+		big[i] = byte(i * 7)
+	}
+	small := func(k, v string, seq uint64) Record {
+		return Record{Seq: seq, Entries: []core.Entry{{Key: []byte(k), Value: []byte(v), Seq: seq, Kind: core.KindPut, WriteTime: 42}}}
+	}
+	wants := []Record{
+		small("a", "before", 1),
+		{Seq: 2, Entries: []core.Entry{{Key: []byte("big"), Value: big, Seq: 2, Kind: core.KindPut, WriteTime: 43}}},
+		small("c", "after", 3),
+	}
+	before := w.Size()
+	for _, r := range wants {
+		if err := w.Append(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := w.Size()-before, int64(3*8)+int64(walPayloadLen(wants[0])+walPayloadLen(wants[1])+walPayloadLen(wants[2])); got != want {
+		t.Fatalf("size grew %d, want %d", got, want)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, good, err := Replay(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(wants) {
+		t.Fatalf("got %d records, want %d", len(got), len(wants))
+	}
+	for i := range wants {
+		if got[i].Seq != wants[i].Seq || len(got[i].Entries) != len(wants[i].Entries) {
+			t.Fatalf("record %d mismatch", i)
+		}
+		for j := range wants[i].Entries {
+			e, w2 := got[i].Entries[j], wants[i].Entries[j]
+			if e.Kind != w2.Kind || string(e.Key) != string(w2.Key) || e.WriteTime != w2.WriteTime {
+				t.Fatalf("entry %d/%d header mismatch", i, j)
+			}
+			if string(e.Value) != string(w2.Value) {
+				t.Fatalf("entry %d/%d value mismatch: got %d bytes, want %d", i, j, len(e.Value), len(w2.Value))
+			}
+		}
+	}
+	if int64(good) != w.Size() {
+		t.Fatalf("replay good=%d, size=%d", good, w.Size())
+	}
+}

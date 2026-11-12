@@ -48,6 +48,14 @@ const headerSize = 8 // crc + length
 // such entries are never age-expired.
 const walV4Flag = uint32(1) << 31
 
+// walStreamThreshold is the payload size above which a record is
+// written straight to the file instead of parked in the pending
+// buffer. A record this big would grow buf to hold it, and buf keeps
+// that capacity for the WAL's lifetime, so one oversized commit
+// permanently reserved its own size in RAM. 4 MiB: small records
+// still batch, big ones stream.
+const walStreamThreshold = 4 << 20
+
 // Record is one batch to append: a commit sequence plus its entries.
 type Record struct {
 	Seq     uint64
@@ -382,8 +390,17 @@ func (w *WAL) Append(rec Record) error {
 		}
 		w.mu.Lock()
 	}
-	err := w.appendLocked(rec)
-	w.mu.Unlock()
+	var err error
+	if w.enc == nil && walPayloadLen(rec) >= walStreamThreshold {
+		// A record too big to park: stream it to the file. w.mu must
+		// drop first — the streamed path takes leadMu, which doCycle
+		// holds while taking w.mu.
+		w.mu.Unlock()
+		err = w.appendStreamed(rec)
+	} else {
+		err = w.appendLocked(rec)
+		w.mu.Unlock()
+	}
 	if err != nil {
 		return err
 	}
@@ -431,6 +448,107 @@ func (w *WAL) appendLocked(rec Record) error {
 	binary.LittleEndian.PutUint32(w.buf[start+4:start+8], uint32(len(payload)))
 	w.size += int64(len(w.buf) - start) // logical size; bytes hit disk via the queue
 	return nil
+}
+
+// walPayloadLen returns a record's encoded plaintext payload size.
+func walPayloadLen(rec Record) int {
+	n := 12 // seq + nentries
+	for _, e := range rec.Entries {
+		n += 17 + len(e.Key) + len(e.Value) // kind+klen+vlen+wtime
+	}
+	return n
+}
+
+// appendStreamed writes a record whose payload reaches walStreamThreshold
+// straight to the file instead of growing buf to hold it. The record
+// layout is identical to the buffered path ([crc][length][payload]), so
+// recovery cannot tell the two apart. The write runs under leadMu:
+// buffered bytes flush first so file order keeps matching sequence
+// order, and appends that land during the write sit in buf behind it.
+// The checksum is taken without materializing the payload (values fold
+// in place), and w.size moves only after every byte is on disk, so a
+// failed write leaves the accounting untouched. A transient write
+// error truncates the partial tail like doCycle; anything else is
+// sticky. (Encrypted records keep the buffered path: the cipher seals
+// the whole payload in one blob.)
+func (w *WAL) appendStreamed(rec Record) error {
+	w.leadMu.Lock()
+	defer w.leadMu.Unlock()
+	if err := w.doCycle(false); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	disk := w.size - int64(len(w.buf)) // file bytes before this record
+	w.mu.Unlock()
+
+	// Pass 1: checksum the payload in place, no copy of the big bytes.
+	crc := crc32.Update(0, crcTable, binary.LittleEndian.AppendUint64(nil, rec.Seq))
+	crc = crc32.Update(crc, crcTable, binary.LittleEndian.AppendUint32(nil, walV4Flag|uint32(len(rec.Entries))))
+	for _, e := range rec.Entries {
+		head := make([]byte, 0, 9+len(e.Key))
+		head = append(head, e.Kind)
+		head = binary.LittleEndian.AppendUint32(head, uint32(len(e.Key)))
+		head = append(head, e.Key...)
+		head = binary.LittleEndian.AppendUint32(head, uint32(len(e.Value)))
+		crc = crc32.Update(crc, crcTable, head)
+		crc = crc32.Update(crc, crcTable, e.Value)
+		tail := binary.LittleEndian.AppendUint64(nil, uint64(e.WriteTime))
+		crc = crc32.Update(crc, crcTable, tail)
+	}
+	plen := walPayloadLen(rec)
+
+	// Pass 2: write the same layout straight out. Values go in one
+	// Write each, from the caller's memory, never through a buffer.
+	hdr := make([]byte, 8)
+	binary.LittleEndian.PutUint32(hdr, crc)
+	binary.LittleEndian.PutUint32(hdr[4:], uint32(plen))
+	if _, err := w.f.Write(hdr); err != nil {
+		return w.streamFailed(disk, err)
+	}
+	seqFlag := binary.LittleEndian.AppendUint64(nil, rec.Seq)
+	seqFlag = binary.LittleEndian.AppendUint32(seqFlag, walV4Flag|uint32(len(rec.Entries)))
+	if _, err := w.f.Write(seqFlag); err != nil {
+		return w.streamFailed(disk, err)
+	}
+	for _, e := range rec.Entries {
+		head := make([]byte, 0, 9+len(e.Key))
+		head = append(head, e.Kind)
+		head = binary.LittleEndian.AppendUint32(head, uint32(len(e.Key)))
+		head = append(head, e.Key...)
+		head = binary.LittleEndian.AppendUint32(head, uint32(len(e.Value)))
+		if _, err := w.f.Write(head); err != nil {
+			return w.streamFailed(disk, err)
+		}
+		if len(e.Value) > 0 {
+			if _, err := w.f.Write(e.Value); err != nil {
+				return w.streamFailed(disk, err)
+			}
+		}
+		tail := binary.LittleEndian.AppendUint64(nil, uint64(e.WriteTime))
+		if _, err := w.f.Write(tail); err != nil {
+			return w.streamFailed(disk, err)
+		}
+	}
+	w.mu.Lock()
+	w.size += int64(8 + plen)
+	w.mu.Unlock()
+	return nil
+}
+
+// streamFailed rolls a streamed record back after a write error: the
+// partial tail is truncated (recovery would discard it anyway) and the
+// error is classified like doCycle's — transient errors return to the
+// caller without wedging the log, anything else sticks.
+func (w *WAL) streamFailed(disk int64, err error) error {
+	sticky := !w.recoverTail(disk) || !transientErr(err)
+	if sticky {
+		w.mu.Lock()
+		if w.werr == nil {
+			w.werr = err
+		}
+		w.mu.Unlock()
+	}
+	return err
 }
 
 // appendEncryptedLocked encodes the record's plaintext payload into a
