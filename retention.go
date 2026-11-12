@@ -65,6 +65,11 @@ func (d *DB) retentionLoop() {
 					d.logf("retention: %v", err)
 				}
 			}
+			if d.streamSeen.Load() {
+				if err := d.streamSweep(); err != nil {
+					d.logf("streams: %v", err)
+				}
+			}
 			d.maybeCompact()
 		}
 	}

@@ -79,6 +79,13 @@ type Options struct {
 	// MB of memory, not its file's size. 0 or less = default (4 MiB
 	// per reader).
 	ReaderCacheBytes int64
+	// Streams: Append/ReadTurns/SetHead write per-turn records the
+	// engine reclaims itself. StreamTurns caps how many turns one
+	// stream keeps (default 200) and StreamMaxAge expires turns older
+	// than this (default 30 days); 0 means the default and a negative
+	// value disables that cap. Heads never expire.
+	StreamTurns  int
+	StreamMaxAge time.Duration
 	// ReturnMemoryBytes: once this many bytes have been flushed since
 	// the last hand-back, faze returns freed heap spans to the OS (a
 	// GC + scavenge after the flush completes). The Go runtime holds
@@ -109,6 +116,12 @@ func (o *Options) fill() {
 	}
 	if o.RetentionInterval <= 0 {
 		o.RetentionInterval = 5 * time.Minute
+	}
+	if o.StreamTurns == 0 {
+		o.StreamTurns = 200
+	}
+	if o.StreamMaxAge == 0 {
+		o.StreamMaxAge = 30 * 24 * time.Hour
 	}
 	if o.ReturnMemoryBytes == 0 {
 		o.ReturnMemoryBytes = 64 << 20
@@ -167,6 +180,7 @@ type DB struct {
 	tombBytes   atomic.Int64 // their key+value bytes
 	sweepStop   chan struct{}
 	sweepWG     sync.WaitGroup
+	streamSeen  atomic.Bool // this store holds (or once held) stream records
 	flushMu     sync.Mutex
 	compactCh   chan struct{}
 	compactStop chan struct{}
@@ -177,6 +191,9 @@ type DB struct {
 // Open opens or recovers the database at opts.Dir.
 func Open(opts Options) (*DB, error) {
 	opts.fill()
+	// A marker file means a previous open wrote stream records; the
+	// sweeper then walks for them from the start.
+	var streamsBeforeOpen bool
 	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -189,6 +206,9 @@ func Open(opts Options) (*DB, error) {
 		copy(levels, m.Levels)
 		m.Levels = levels
 	}
+	if _, err := os.Stat(filepath.Join(opts.Dir, streamMarkerFile)); err == nil {
+		streamsBeforeOpen = true
+	}
 	d := &DB{
 		opts:        opts,
 		enc:         opts.Encryption,
@@ -199,6 +219,9 @@ func Open(opts Options) (*DB, error) {
 		compactCh:   make(chan struct{}, 1),
 		compactStop: make(chan struct{}),
 		sweepStop:   make(chan struct{}),
+	}
+	if streamsBeforeOpen {
+		d.streamSeen.Store(true)
 	}
 	if opts.ReturnMemoryBytes < 0 {
 		opts.ReturnMemoryBytes = 0 // negative = disabled
@@ -278,10 +301,11 @@ func Open(opts Options) (*DB, error) {
 	d.sweepOrphans()
 	d.dropEmptySSTs()
 
-	if len(opts.Retention) > 0 {
-		d.sweepWG.Add(1)
-		go d.retentionLoop()
-	}
+	// The sweeper always runs; it only does work when retention rules
+	// exist or this store has stream records (the marker file names
+	// streams written by a previous open).
+	d.sweepWG.Add(1)
+	go d.retentionLoop()
 	d.compactWG.Add(1)
 	go d.compactionLoop()
 	return d, nil

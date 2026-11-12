@@ -359,3 +359,156 @@ func TestSessionGrowth(t *testing.T) {
 	t.Logf("HEAP CYCLE early-quarter peak %.1f MB, late-quarter peak %.1f MB (ratio %.2f; ~1.0 means the heap plateaus, not climbs)",
 		float64(earlyPeak)/(1<<10), float64(latePeak)/(1<<10), float64(latePeak)/float64(earlyPeak))
 }
+
+// headJSON is the stream head: a small current-state summary the
+// caller rewrites every turn, the record faze streams keep small on
+// purpose.
+func headJSON(i int) []byte {
+	return []byte(fmt.Sprintf(`{"session_id":"tg-1792771266377041490","turns_seen":%d,"summary":"agent session summary: plan applied, checks green, next step queued","recent":["t%d","t%d","t%d"],"folded":{"message_count":%d,"checkpoints":%d}}`,
+		i, i-1, i-2, i-3, 1000+i, 50+i%10))
+}
+
+// TestSessionGrowthStreams is the same session store as
+// TestSessionGrowth, written the way faze streams want it: each turn
+// is its own Append record, the head is one small SetHead, and engine
+// retention caps the turns. Run with FAZE_GROWTH_BENCH=1.
+func TestSessionGrowthStreams(t *testing.T) {
+	if os.Getenv("FAZE_GROWTH_BENCH") == "" {
+		t.Skip("growth recipe: set FAZE_GROWTH_BENCH=1 to run")
+	}
+	turns := 400
+	if v := os.Getenv("FAZE_GROWTH_TURNS"); v != "" {
+		fmt.Sscanf(v, "%d", &turns)
+	}
+	dir := t.TempDir()
+	// A small memtable forces regular flushes: at Ceraa's per-turn
+	// sizes the default 4 MB table would never spill, and the point
+	// of the recipe is the flush/compaction/reclaim path.
+	d, err := Open(Options{Dir: dir, NoSync: true, RetentionInterval: 200 * time.Millisecond, StreamTurns: 150, MemTableSize: 64 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	key := []byte("sess\x00tg-1792771266377041490")
+	var samples []growthSample
+	prevFiles := map[string]int64{}
+	var heapPeak, heapSysPeak uint64
+	var totalNewSST int64
+	start := time.Now()
+
+	for i := 0; i < turns; i++ {
+		if err := d.Append(key, []byte(turnJSON(1000000+i))); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetHead(key, headJSON(i+1)); err != nil {
+			t.Fatal(err)
+		}
+		sst, wal, files := dirSizes(dir)
+		var newSST int64
+		for name, sz := range files {
+			if _, ok := prevFiles[name]; !ok {
+				newSST += sz
+			}
+		}
+		prevFiles = files
+		totalNewSST += newSST
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		if m.HeapAlloc > heapPeak {
+			heapPeak = m.HeapAlloc
+		}
+		if m.HeapSys > heapSysPeak {
+			heapSysPeak = m.HeapSys
+		}
+		st := d.Stats()
+		nr, mapped := readerMap(d)
+		unclosed := sstpkg.UnclosedReaders()
+		fileKB, anonKB := memMapRSS()
+		s := growthSample{i + 1, sst, wal, newSST,
+			m.HeapAlloc >> 10, m.HeapSys >> 10, rssKB(), uint64(st.MemtableBytes) >> 10,
+			nr, unclosed, mapped, fileKB, anonKB, m.NumGC}
+		samples = append(samples, s)
+	}
+
+	for _, s := range samples {
+		if s.turn <= 5 || s.turn%10 == 0 {
+			t.Logf("turn %4d: sst %6.1f MB (+%5.2f)  wal %5.1f  heap %6.1f (sys %6.1f)  rss %6.1f  memtable %5.1f  gc %d",
+				s.turn, float64(s.sst)/(1<<20), float64(s.newSST)/(1<<20), float64(s.wal)/(1<<20),
+				float64(s.heapKB)/(1<<10), float64(s.heapSys)/(1<<10), float64(s.rssKB)/(1<<10),
+				float64(s.memKB)/(1<<10), s.numGC)
+		}
+	}
+
+	var sum, peak int64
+	n := 0
+	for _, s := range samples[len(samples)*3/4:] {
+		sum += s.sst
+		n++
+		if s.sst > peak {
+			peak = s.sst
+		}
+	}
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	turns2, rerr := d.ReadTurns(key, 0)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var live int64
+	for _, v := range turns2 {
+		live += int64(len(v))
+	}
+	if h, err := d.Head(key); err != nil {
+		t.Fatal(err)
+	} else {
+		live += int64(len(h))
+	}
+	t.Logf("SUMMARY live turns %d + head (%.2f MB) | steady dir mean %.2f MB peak %.2f MB | sst bytes/turn %.2f MB | heap peak %.1f MB sys %.1f MB | gc cycles %d total pauses %v | wall %v",
+		len(turns2), float64(live)/(1<<20), float64(sum/int64(n))/(1<<20), float64(peak)/(1<<20),
+		float64(totalNewSST)/float64(turns)/(1<<20), float64(heapPeak)/(1<<20), float64(heapSysPeak)/(1<<20),
+		m.NumGC, time.Duration(m.PauseTotalNs).Round(time.Millisecond), time.Since(start).Round(time.Second))
+
+	earlyPeak, latePeak := uint64(0), uint64(0)
+	for _, s := range samples[:len(samples)/4] {
+		if s.heapKB > earlyPeak {
+			earlyPeak = s.heapKB
+		}
+	}
+	for _, s := range samples[len(samples)*3/4:] {
+		if s.heapKB > latePeak {
+			latePeak = s.heapKB
+		}
+	}
+	var rssPeak, memPeak, mappedPeak uint64
+	var readersPeak int
+	var filePeak, anonPeak uint64
+	for _, s := range samples {
+		if uint64(s.mapped) > mappedPeak {
+			mappedPeak = uint64(s.mapped)
+		}
+		if s.readers > readersPeak {
+			readersPeak = s.readers
+		}
+		if s.rssKB > rssPeak {
+			rssPeak = s.rssKB
+		}
+		if s.memKB > memPeak {
+			memPeak = s.memKB
+		}
+		if s.fileRSS > filePeak {
+			filePeak = s.fileRSS
+		}
+		if s.anonRSS > anonPeak {
+			anonPeak = s.anonRSS
+		}
+	}
+	t.Logf("RAM MAP peak rss %.1f MB (file %.1f anon %.1f) | peak heap alloc %.1f MB sys %.1f MB | peak engine memtable %.1f MB | peak cached readers %d mapped %.1f MB | final heap alloc %.1f MB rss %.1f MB",
+		float64(rssPeak)/(1<<10), float64(filePeak)/(1<<10), float64(anonPeak)/(1<<10),
+		float64(heapPeak)/(1<<20), float64(heapSysPeak)/(1<<20),
+		float64(memPeak)/(1<<10), readersPeak, float64(mappedPeak)/(1<<20),
+		float64(m.HeapAlloc)/(1<<20), float64(rssKB())/(1<<10))
+	dumpTopMappings()
+	t.Logf("HEAP CYCLE early-quarter peak %.1f MB, late-quarter peak %.1f MB (ratio %.2f; ~1.0 means the heap plateaus, not climbs)",
+		float64(earlyPeak)/(1<<10), float64(latePeak)/(1<<10), float64(latePeak)/float64(earlyPeak))
+}
