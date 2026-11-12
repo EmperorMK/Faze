@@ -170,25 +170,29 @@ func Restore(backupDir, dbDir string, opts Options) (*DB, error) {
 func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	var releases []func()
+	defer func() { runReleases(releases) }()
 	files := append([]string(nil), d.levels[0]...)
 	sortFilesDesc(files)
 	for _, f := range files {
-		r, err := d.reader(f)
+		r, release, err := d.reader(f)
 		if err != nil {
 			continue
 		}
+		releases = append(releases, release)
 		if e, ok, _ := r.Get(key, at); ok {
-			return e, true
+			return copyEntry(e), true // owned bytes; the borrow dies here
 		}
 	}
 	for lv := 1; lv < len(d.levels); lv++ {
 		for _, f := range d.levels[lv] {
-			r, err := d.reader(f)
+			r, release, err := d.reader(f)
 			if err != nil {
 				continue
 			}
+			releases = append(releases, release)
 			if e, ok, _ := r.Get(key, at); ok {
-				return e, true
+				return copyEntry(e), true // owned bytes; the borrow dies here
 			}
 		}
 	}

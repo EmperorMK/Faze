@@ -10,6 +10,8 @@
 package sst
 
 import (
+	"runtime"
+	"sync/atomic"
 	"syscall"
 
 	"encoding/binary"
@@ -91,6 +93,21 @@ func NewWriter(path string, blockSize int, cfg *encrypt.Config) (*Writer, error)
 	}
 	return w, nil
 }
+
+// liveMmaps counts sst Readers with an active mmap. It exists so
+// tooling can verify retired readers really get unmapped; it is not a
+// part of the file format.
+var liveMmaps atomic.Int64
+
+// LiveMmaps reports how many SST readers currently hold an mmap.
+func LiveMmaps() int64 { return liveMmaps.Load() }
+
+// unclosedReaders counts Readers the garbage collector finalized while
+// still holding an mmap, i.e. readers whose Close was never called.
+var unclosedReaders atomic.Int64
+
+// UnclosedReaders reports how many Readers were finalized unclosed.
+func UnclosedReaders() int64 { return unclosedReaders.Load() }
 
 // Add appends one entry.
 func (w *Writer) Add(e core.Entry) {
@@ -389,6 +406,7 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 		f.Close()
 		return nil, fmt.Errorf("sst: %s mmap: %w", path, err)
 	}
+	liveMmaps.Add(1)
 	var foot []byte
 	var ver uint64
 	// Legacy v1/v2 footer (64 bytes, 7 fields, no flags) is checked
@@ -512,8 +530,16 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 		pos += 12
 		metas = append(metas, indexEntry{lastKey: k, offset: int64(off), size: sz})
 	}
-	return &Reader{f: f, mm: mm, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
-		bloomOff: bloomOff, bloomLen: bloomLen, checked: make(map[int64]bool), fc: fc}, nil
+	r := &Reader{f: f, mm: mm, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
+		bloomOff: bloomOff, bloomLen: bloomLen, checked: make(map[int64]bool), fc: fc}
+	// Diagnostic: a Reader finalized while still mapped means a Close
+	// was skipped somewhere. Tooling counts these.
+	runtime.SetFinalizer(r, func(r *Reader) {
+		if r.mm != nil {
+			unclosedReaders.Add(1)
+		}
+	})
+	return r, nil
 }
 
 // checksummedFrom validates and returns the payload of a crc-prefixed
@@ -627,6 +653,7 @@ func (r *Reader) Close() error {
 	if r.mm != nil {
 		syscall.Munmap(r.mm)
 		r.mm = nil
+		liveMmaps.Add(-1)
 	}
 	return r.f.Close()
 }

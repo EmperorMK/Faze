@@ -75,19 +75,23 @@ func (d *DB) compact(from, take int) {
 	d.mu.RUnlock()
 
 	readers := make([]*sst.Reader, 0, len(srcFiles)+len(next))
+	var releases []func()
+	defer func() { runReleases(releases) }()
 	var err error
 	for _, f := range srcFiles {
-		r, e := d.reader(f)
+		r, release, e := d.reader(f)
 		if e != nil {
 			err = e
 			return
 		}
+		releases = append(releases, release)
 		readers = append(readers, r)
 	}
-	nextReaders, pickedNames, err := d.pickOverlapping(next, srcFiles)
+	nextReaders, pickedNames, nextReleases, err := d.pickOverlapping(next, srcFiles)
 	if err != nil {
 		return
 	}
+	releases = append(releases, nextReleases...)
 	readers = append(readers, nextReaders...)
 
 	minSnap := d.minActiveSeq()
@@ -136,8 +140,25 @@ func (d *DB) compact(from, take int) {
 	if os.Getenv("FAZE_TRACE") != "" {
 		fmt.Fprintf(os.Stderr, "TRACE levels now %v\n", d.levels)
 	}
-	// The file is unlinked; open readers keep serving data (Linux keeps
-	// unlinked-but-open files readable), so we do not close them here.
+	// Retire the readers of the removed files: an mmap must not stay
+	// resident after its file dies. A reader with no borrow out is
+	// unmapped now; one still borrowed (an open iterator over it) is
+	// unmapped by the borrower's release.
+	d.readerMu.Lock()
+	var dead []*readerEntry
+	for f := range removed {
+		if e := d.readers[f]; e != nil {
+			e.retired = true
+			delete(d.readers, f)
+			if e.refs.Load() == 0 {
+				dead = append(dead, e)
+			}
+		}
+	}
+	d.readerMu.Unlock()
+	for _, e := range dead {
+		e.closeIfRetired()
+	}
 	for f := range removed {
 		if err := os.Remove(filepath.Join(d.opts.Dir, f)); err != nil && !os.IsNotExist(err) {
 			fmt.Fprintf(os.Stderr, "faze: compaction: remove %s: %v\n", f, err)
@@ -190,16 +211,16 @@ func contains(list []string, s string) bool {
 
 // pickOverlapping selects next-level files whose key ranges overlap the
 // source files'.
-func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, error) {
+func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, []func(), error) {
 	if len(next) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	// Compute [minKey, maxKey] over the source files.
 	var lo, hi []byte
 	for _, f := range srcFiles {
-		r, err := d.reader(f)
+		r, release, err := d.reader(f)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		it := r.Iter()
 		if it.Next() {
@@ -210,16 +231,18 @@ func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, 
 		}
 		it.Close()
 		last := r.LastKey()
+		release()
 		if hi == nil || (core.Entry{Key: last}).CompareKey(hi) > 0 {
 			hi = append([]byte(nil), last...)
 		}
 	}
 	var out []*sst.Reader
 	var pickedNames []string
+	var releases []func()
 	for _, f := range next {
-		r, err := d.reader(f)
+		r, release, err := d.reader(f)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		first := r.Iter()
 		overlap := false
@@ -233,10 +256,13 @@ func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, 
 		first.Close()
 		if overlap {
 			out = append(out, r)
+			releases = append(releases, release)
 			pickedNames = append(pickedNames, f)
+		} else {
+			release()
 		}
 	}
-	return out, pickedNames, nil
+	return out, pickedNames, releases, nil
 }
 
 // mergeInto merges readers into new files at the target level, applying

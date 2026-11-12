@@ -37,11 +37,16 @@ type Iterator struct {
 	pend    *core.Entry         // eligible storage entry not yet yielded
 
 	pinSeq uint64 // read point registered in db.snaps; released on Close
+
+	// releases frees the SST reader borrows this iterator holds; run
+	// once, at Close.
+	releases []func()
 }
 
 // newIteratorAt assembles the merged source list at read sequence at.
-// Storage sources are snapshotted under d.mu; the SST readers they hand
-// out stay valid even if compaction later retires their files.
+// Storage sources are snapshotted under d.mu; the SST reader borrows
+// they hand out stay valid until the iterator is closed, even if
+// compaction retires their files in between (refcounted readers).
 func (d *DB) newIteratorAt(start, end []byte, at uint64) *Iterator {
 	it := &Iterator{db: d, at: at, end: end}
 	d.mu.RLock()
@@ -57,11 +62,12 @@ func (d *DB) newIteratorAt(start, end []byte, at uint64) *Iterator {
 	}
 	addSources := func(files []string) bool {
 		for _, f := range files {
-			r, err := d.reader(f)
+			r, release, err := d.reader(f)
 			if err != nil {
 				it.err = err
 				return false
 			}
+			it.releases = append(it.releases, release)
 			s, err := r.SeekGE(start, at)
 			if err != nil {
 				it.err = err
@@ -225,6 +231,10 @@ func (it *Iterator) Close() {
 		it.m.Close()
 		it.m = nil
 	}
+	for _, f := range it.releases {
+		f()
+	}
+	it.releases = nil
 	if it.pinSeq != 0 && it.db != nil {
 		seq := it.pinSeq
 		it.pinSeq = 0

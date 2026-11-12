@@ -125,7 +125,7 @@ type DB struct {
 	mem      *memtable.Memtable
 	imms     []*memtable.Memtable // rotated, waiting to flush (newest first)
 	levels   [][]string           // file names per level (levels[0] = L0)
-	readers  map[string]*sst.Reader
+	readers  map[string]*readerEntry
 	enc      *encrypt.Config // at-rest encryption; nil = plaintext
 	readerMu sync.RWMutex
 	lockFile *os.File // flock on the data dir: one writer process at a time
@@ -172,7 +172,7 @@ func Open(opts Options) (*DB, error) {
 		enc:         opts.Encryption,
 		manifest:    m,
 		levels:      m.Levels,
-		readers:     make(map[string]*sst.Reader),
+		readers:     make(map[string]*readerEntry),
 		conflicts:   make(map[string]uint64),
 		compactCh:   make(chan struct{}, 1),
 		compactStop: make(chan struct{}),
@@ -284,14 +284,14 @@ func (d *DB) Close() error {
 	defer d.mu.Unlock()
 	var firstErr error
 	d.readerMu.RLock()
-	for _, r := range d.readers {
-		if err := r.Close(); err != nil && firstErr == nil {
+	for _, e := range d.readers {
+		if err := e.r.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	d.readerMu.RUnlock()
 	d.readerMu.Lock()
-	d.readers = make(map[string]*sst.Reader)
+	d.readers = make(map[string]*readerEntry)
 	d.readerMu.Unlock()
 	if d.lockFile != nil {
 		_ = fcntlLock(d.lockFile, syscall.F_UNLCK)
@@ -533,6 +533,14 @@ func (d *DB) Get(key []byte) ([]byte, error) {
 // memtables and levels (newest source wins). Read errors from storage
 // (a corrupt table, an unopenable file) are returned, never silently
 // skipped: a miss on unreadable data would lie to the caller.
+// runReleases frees reader borrows taken by a short-lived read path
+// (Get/Scan): every release func runs even when the walk returns early.
+func runReleases(releases []func()) {
+	for _, f := range releases {
+		f()
+	}
+}
+
 func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -552,27 +560,33 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 			return e, true, nil
 		}
 	}
+	var releases []func()
+	defer func() { runReleases(releases) }()
 	// L0: d.levels[0] is kept newest-first (flushes prepend; compaction
 	// preserves order), so it can be walked directly.
 	for _, f := range d.levels[0] {
-		r, err := d.reader(f)
+		r, release, err := d.reader(f)
 		if err != nil {
 			return core.Entry{}, false, err
 		}
+		releases = append(releases, release)
 		if e, ok, err := r.Get(key, at); err != nil {
 			return core.Entry{}, false, err
 		} else if ok {
-			return e, true, nil
+			// SST entries subslice into the mmap; the borrow dies at
+			// this return, so hand back owned bytes.
+			return copyEntry(e), true, nil
 		}
 	}
 	// Deeper levels: files do not overlap; range + bloom filters skip
 	// files that cannot hold the key.
 	for lv := 1; lv < len(d.levels); lv++ {
 		for _, f := range d.levels[lv] {
-			r, err := d.reader(f)
+			r, release, err := d.reader(f)
 			if err != nil {
 				return core.Entry{}, false, err
 			}
+			releases = append(releases, release)
 			first := r.FirstKey()
 			if first != nil && (core.Entry{Key: key}).CompareKey(first) < 0 {
 				continue
@@ -587,30 +601,69 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 			if e, ok, err := r.Get(key, at); err != nil {
 				return core.Entry{}, false, err
 			} else if ok {
-				return e, true, nil
+				return copyEntry(e), true, nil // owned bytes; see above
 			}
 		}
 	}
 	return core.Entry{}, false, nil
 }
 
+// readerEntry wraps a cached SST reader with a borrow count. A
+// compaction retires files; a retired reader's mmap stays alive only
+// while a borrow is out and is unmapped at the last release. Without
+// the refcount the cache grows with every flush and retired files'
+// mapped pages pile up in the process RSS.
+type readerEntry struct {
+	r         *sst.Reader
+	refs      atomic.Int64
+	retired   bool // guarded by readerMu
+	closeOnce sync.Once
+}
+
+// closeIfRetired unmaps and closes the reader exactly once.
+func (e *readerEntry) closeIfRetired() {
+	e.closeOnce.Do(func() { e.r.Close() })
+}
+
 // reader opens (and caches) an SST reader for a file in the DB dir.
-// Safe for concurrent use; it does not require d.mu.
-func (d *DB) reader(name string) (*sst.Reader, error) {
+// Safe for concurrent use; it does not require d.mu. The returned
+// release func MUST be called when done with the reader.
+func (d *DB) reader(name string) (*sst.Reader, func(), error) {
 	d.readerMu.RLock()
-	r, ok := d.readers[name]
-	d.readerMu.RUnlock()
-	if ok {
-		return r, nil
+	if e := d.readers[name]; e != nil {
+		e.refs.Add(1)
+		d.readerMu.RUnlock()
+		return e.r, func() { d.releaseReader(e) }, nil
 	}
+	d.readerMu.RUnlock()
 	r, err := sst.Open(filepath.Join(d.opts.Dir, name), d.enc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	d.readerMu.Lock()
-	d.readers[name] = r
+	if old := d.readers[name]; old != nil {
+		old.refs.Add(1)
+		d.readerMu.Unlock()
+		r.Close() // lost the race; the cached reader wins
+		return old.r, func() { d.releaseReader(old) }, nil
+	}
+	e := &readerEntry{r: r}
+	d.readers[name] = e
+	e.refs.Add(1)
 	d.readerMu.Unlock()
-	return r, nil
+	return e.r, func() { d.releaseReader(e) }, nil
+}
+
+// releaseReader ends one borrow. The last release of a retired reader
+// unmaps it.
+func (d *DB) releaseReader(e *readerEntry) {
+	d.readerMu.Lock()
+	n := e.refs.Add(-1)
+	done := n == 0 && e.retired
+	d.readerMu.Unlock()
+	if done {
+		e.closeIfRetired()
+	}
 }
 
 // Scan returns all live key/value pairs with key in [start, end] at the
@@ -646,14 +699,17 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 	for i := len(d.imms) - 1; i >= 0; i-- {
 		addMem(d.imms[i])
 	}
+	var releases []func()
+	defer func() { runReleases(releases) }()
 	l0 := append([]string(nil), d.levels[0]...)
 	sort.Slice(l0, func(i, j int) bool { return l0[i] > l0[j] })
 	for _, f := range l0 {
-		r, err := d.reader(f)
+		r, release, err := d.reader(f)
 		if err != nil {
 			d.mu.RUnlock()
 			return nil, err
 		}
+		releases = append(releases, release)
 		it, err := r.SeekGE(start, at)
 		if err != nil {
 			d.mu.RUnlock()
@@ -664,11 +720,12 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 	}
 	for lv := 1; lv < len(d.levels); lv++ {
 		for _, f := range d.levels[lv] {
-			r, err := d.reader(f)
+			r, release, err := d.reader(f)
 			if err != nil {
 				d.mu.RUnlock()
 				return nil, err
 			}
+			releases = append(releases, release)
 			it, err := r.SeekGE(start, at)
 			if err != nil {
 				d.mu.RUnlock()
