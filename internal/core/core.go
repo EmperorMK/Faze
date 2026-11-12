@@ -17,6 +17,10 @@ type Entry struct {
 	Value []byte
 	Seq   uint64
 	Kind  byte
+	// WriteTime is the entry's write time as unix nanoseconds.
+	// Zero means unknown: entries read from pre-v4 SST or WAL files
+	// have no recorded time and are never age-expired.
+	WriteTime int64
 }
 
 // Kind returns the entry kind as a string for debugging.

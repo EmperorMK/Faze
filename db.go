@@ -59,6 +59,20 @@ type Options struct {
 	// encrypted refuses to open without the same key (ErrEncrypted,
 	// ErrWrongKey). nil means plaintext.
 	Encryption *encrypt.Config
+	// Retention rules the engine enforces for you (see RetentionRule).
+	// Each rule expires keys by age and/or caps how many are kept per
+	// group; a background sweeper runs the rules every
+	// RetentionInterval and compaction enforces the age part as it
+	// merges. Empty means no retention.
+	Retention         []RetentionRule
+	RetentionInterval time.Duration // sweeper period (default 5m)
+	// MaxBatchEntries caps one DeleteRange commit: a large sweep is a
+	// series of commits of this many tombstones, not one giant write.
+	MaxBatchEntries int
+	// MaxCompactionPasses is how many level compactions one nudge may
+	// run back to back, so an L0 storm drains down the levels instead
+	// of moving one level per nudge.
+	MaxCompactionPasses int
 }
 
 func (o *Options) fill() {
@@ -79,6 +93,15 @@ func (o *Options) fill() {
 	}
 	if o.SSTMaxSize <= 0 {
 		o.SSTMaxSize = 16 << 20
+	}
+	if o.RetentionInterval <= 0 {
+		o.RetentionInterval = 5 * time.Minute
+	}
+	if o.MaxBatchEntries <= 0 {
+		o.MaxBatchEntries = 10000
+	}
+	if o.MaxCompactionPasses <= 0 {
+		o.MaxCompactionPasses = 8
 	}
 }
 
@@ -117,7 +140,11 @@ type DB struct {
 	fileID      atomic.Uint64     // last SST file id issued
 	conflicts   map[string]uint64 // key -> last commit seq
 	snapMu      sync.Mutex
-	snaps       []uint64 // active snapshot read seqs
+	snaps       []uint64     // active snapshot read seqs
+	tombCount   atomic.Int64 // tombstones written minus ones compaction dropped
+	tombBytes   atomic.Int64 // their key+value bytes
+	sweepStop   chan struct{}
+	sweepWG     sync.WaitGroup
 	flushMu     sync.Mutex
 	compactCh   chan struct{}
 	compactStop chan struct{}
@@ -149,6 +176,7 @@ func Open(opts Options) (*DB, error) {
 		conflicts:   make(map[string]uint64),
 		compactCh:   make(chan struct{}, 1),
 		compactStop: make(chan struct{}),
+		sweepStop:   make(chan struct{}),
 	}
 	// Exclusive lock on the data directory: a second process opening the
 	// same dir is refused instead of corrupting it (boltdb discipline).
@@ -222,7 +250,12 @@ func Open(opts Options) (*DB, error) {
 	// and the unlink loop in compact() leaves retired tables behind. See
 	// sweepOrphans. Must run before the compaction loop and any reader.
 	d.sweepOrphans()
+	d.dropEmptySSTs()
 
+	if len(opts.Retention) > 0 {
+		d.sweepWG.Add(1)
+		go d.retentionLoop()
+	}
 	d.compactWG.Add(1)
 	go d.compactionLoop()
 	return d, nil
@@ -240,6 +273,10 @@ func walSize(path string) int64 {
 func (d *DB) Close() error {
 	if !d.closed.CompareAndSwap(false, true) {
 		return nil
+	}
+	if d.sweepStop != nil {
+		close(d.sweepStop)
+		d.sweepWG.Wait()
 	}
 	close(d.compactStop)
 	d.compactWG.Wait()
@@ -695,6 +732,12 @@ type Stats struct {
 	WALBytes      int64
 	MemtableBytes int64
 	VisibleSeq    uint64
+	// Operator fields for "is retention keeping up":
+	L0Files           int    // files at L0 (flush backlog)
+	CompactPending    int    // levels currently over their trigger
+	OldestSnapshotSeq uint64 // read point holding back version GC
+	Tombstones        int64  // live tombstones (written minus reclaimed)
+	TombstoneBytes    int64  // their approximate bytes
 }
 
 // LevelStat describes one level.
@@ -709,7 +752,17 @@ func (d *DB) Stats() Stats {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	s := Stats{WALBytes: d.wal.Size(), MemtableBytes: d.mem.SizeBytes(),
-		VisibleSeq: d.visibleSeq.Load()}
+		VisibleSeq: d.visibleSeq.Load(), L0Files: len(d.levels[0]),
+		OldestSnapshotSeq: d.minActiveSeq(),
+		Tombstones:        d.tombCount.Load(), TombstoneBytes: d.tombBytes.Load()}
+	if d.levels[0] != nil && len(d.levels[0]) >= d.opts.L0Trigger {
+		s.CompactPending++
+	}
+	for lv := 1; lv < len(d.levels); lv++ {
+		if len(d.levels[lv]) >= d.opts.LevelRatio {
+			s.CompactPending++
+		}
+	}
 	for lv, files := range d.levels {
 		ls := LevelStat{Level: lv, Files: len(files)}
 		for _, f := range files {
@@ -724,7 +777,9 @@ func (d *DB) Stats() Stats {
 
 func (s Stats) String() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "visible_seq=%d memtable=%dB wal=%dB\n", s.VisibleSeq, s.MemtableBytes, s.WALBytes)
+	fmt.Fprintf(&b, "visible_seq=%d memtable=%dB wal=%dB l0_files=%d compact_pending=%d oldest_snapshot_seq=%d tombstones=%d tombstone_bytes=%d\n",
+		s.VisibleSeq, s.MemtableBytes, s.WALBytes, s.L0Files, s.CompactPending,
+		s.OldestSnapshotSeq, s.Tombstones, s.TombstoneBytes)
 	for _, l := range s.Levels {
 		fmt.Fprintf(&b, "  L%d: %d files, %d bytes\n", l.Level, l.Files, l.Bytes)
 	}

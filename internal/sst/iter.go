@@ -49,7 +49,7 @@ func (it *BlockIter) Next() bool {
 			it.buf, it.pos = b, 0
 			continue
 		}
-		e, n := decodeEntry(it.buf[it.pos:])
+		e, n := decodeEntry(it.buf[it.pos:], it.r.ver >= 4)
 		if n <= 0 {
 			it.err, it.valid = errors.New("sst: bad block decode"), false
 			return false

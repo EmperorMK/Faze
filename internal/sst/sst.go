@@ -29,7 +29,7 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 var magic = [8]byte{'F', 'L', 'I', 'N', 'T', 'S', 'S', 'T'}
 
 const (
-	version    = 3
+	version    = 4
 	footerSize = 8 + 8*9 // magic + version/index/count/seqs/bloom/flags/enc-hdr offsets
 
 	flagEncrypted = 1 << 0 // footer flags, field 8
@@ -118,6 +118,7 @@ func (w *Writer) Add(e core.Entry) {
 	w.buf = append(w.buf, e.Key...)
 	w.buf = append(w.buf, e.Kind)
 	w.buf = binary.AppendUvarint(w.buf, e.Seq)
+	w.buf = binary.LittleEndian.AppendUint64(w.buf, uint64(e.WriteTime)) // v4: per-entry write time
 	w.buf = binary.AppendUvarint(w.buf, uint64(len(e.Value)))
 	w.buf = append(w.buf, e.Value...)
 
@@ -314,6 +315,7 @@ func lastKeyInBlock(b []byte) ([]byte, error) {
 		pos++ // kind
 		seq, n = binary.Uvarint(b[pos:])
 		pos += n
+		pos += 8 // v4 write time
 		vlen, n = binary.Uvarint(b[pos:])
 		pos += n + int(vlen)
 		if pos > len(b) {
@@ -328,6 +330,7 @@ func lastKeyInBlock(b []byte) ([]byte, error) {
 		next := kstart + int(kl) + 1
 		_, n2 := binary.Uvarint(b[next:])
 		next += n2
+		next += 8 // v4 write time
 		vl, n3 := binary.Uvarint(b[next:])
 		next += n3 + int(vl)
 		if next >= len(b) {
@@ -349,6 +352,7 @@ type Reader struct {
 	count        uint64
 	minSeq       uint64
 	maxSeq       uint64
+	ver          uint64 // file format version (entries carry a write time at >= 4)
 	mu           sync.Mutex
 	checked      map[int64]bool // block offsets already crc-verified
 	maxSeqInFile uint64
@@ -508,7 +512,7 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 		pos += 12
 		metas = append(metas, indexEntry{lastKey: k, offset: int64(off), size: sz})
 	}
-	return &Reader{f: f, mm: mm, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq,
+	return &Reader{f: f, mm: mm, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
 		bloomOff: bloomOff, bloomLen: bloomLen, checked: make(map[int64]bool), fc: fc}, nil
 }
 
@@ -583,7 +587,7 @@ func (r *Reader) FirstKey() []byte {
 	if err != nil {
 		return nil
 	}
-	e, n := decodeEntry(b)
+	e, n := decodeEntry(b, r.ver >= 4)
 	if n <= 0 {
 		return nil
 	}
@@ -686,7 +690,7 @@ func (r *Reader) Get(key []byte, at uint64) (core.Entry, bool, error) {
 	if err != nil {
 		return core.Entry{}, false, err
 	}
-	best, found := decodeGet(b, key, at)
+	best, found := decodeGet(b, key, at, r.ver >= 4)
 	return best, found, nil
 }
 
@@ -700,14 +704,14 @@ var scratchPool = sync.Pool{New: func() any { return new(decodeScratch) }}
 
 // decodeGet scans a block for key's newest version <= at, decoding into
 // pooled scratch buffers and copying only the winning entry.
-func decodeGet(b []byte, key []byte, at uint64) (core.Entry, bool) {
+func decodeGet(b []byte, key []byte, at uint64, hasTime bool) (core.Entry, bool) {
 	sc := scratchPool.Get().(*decodeScratch)
 	defer scratchPool.Put(sc)
 	var best core.Entry
 	found := false
 	pos := 0
 	for pos < len(b) {
-		e, n := decodeEntryInto(b[pos:], sc.key, sc.val)
+		e, n := decodeEntryInto(b[pos:], sc.key, sc.val, hasTime)
 		if n <= 0 {
 			return core.Entry{}, false
 		}
@@ -734,7 +738,7 @@ func decodeGet(b []byte, key []byte, at uint64) (core.Entry, bool) {
 // decodeEntryInto decodes one entry into reusable key/value buffers
 // (append semantics; the buffers grow as needed). The returned Entry
 // aliases the buffers and stays valid only until the next decode.
-func decodeEntryInto(b []byte, keyBuf, valBuf []byte) (core.Entry, int) {
+func decodeEntryInto(b []byte, keyBuf, valBuf []byte, hasTime bool) (core.Entry, int) {
 	pos := 0
 	kl, n := binary.Uvarint(b[pos:])
 	if n <= 0 {
@@ -756,6 +760,14 @@ func decodeEntryInto(b []byte, keyBuf, valBuf []byte) (core.Entry, int) {
 		return core.Entry{}, 0
 	}
 	pos += n
+	wt := int64(0)
+	if hasTime {
+		if pos+8 > len(b) {
+			return core.Entry{}, 0
+		}
+		wt = int64(binary.LittleEndian.Uint64(b[pos:]))
+		pos += 8
+	}
 	vl, n := binary.Uvarint(b[pos:])
 	if n <= 0 {
 		return core.Entry{}, 0
@@ -766,11 +778,11 @@ func decodeEntryInto(b []byte, keyBuf, valBuf []byte) (core.Entry, int) {
 	}
 	valBuf = append(valBuf[:0], b[pos:pos+int(vl)]...)
 	pos += int(vl)
-	return core.Entry{Key: keyBuf, Value: valBuf, Seq: seq, Kind: kind}, pos
+	return core.Entry{Key: keyBuf, Value: valBuf, Seq: seq, Kind: kind, WriteTime: wt}, pos
 }
 
 // decodeEntry decodes one entry; returns bytes consumed, or n<=0 on error.
-func decodeEntry(b []byte) (core.Entry, int) {
+func decodeEntry(b []byte, hasTime bool) (core.Entry, int) {
 	pos := 0
 	kl, n := binary.Uvarint(b[pos:])
 	if n <= 0 {
@@ -792,6 +804,14 @@ func decodeEntry(b []byte) (core.Entry, int) {
 		return core.Entry{}, 0
 	}
 	pos += n
+	wt := int64(0)
+	if hasTime {
+		if pos+8 > len(b) {
+			return core.Entry{}, 0
+		}
+		wt = int64(binary.LittleEndian.Uint64(b[pos:]))
+		pos += 8
+	}
 	vl, n := binary.Uvarint(b[pos:])
 	if n <= 0 {
 		return core.Entry{}, 0
@@ -802,7 +822,7 @@ func decodeEntry(b []byte) (core.Entry, int) {
 	}
 	val := append([]byte(nil), b[pos:pos+int(vl)]...)
 	pos += int(vl)
-	return core.Entry{Key: key, Value: val, Seq: seq, Kind: kind}, pos
+	return core.Entry{Key: key, Value: val, Seq: seq, Kind: kind, WriteTime: wt}, pos
 }
 
 // Iter returns an iterator over the whole file (all versions).
@@ -824,7 +844,7 @@ func (r *Reader) SeekGE(start []byte, at uint64) (*BlockIter, error) {
 		}
 		it.buf, it.pos = b, 0
 		for it.pos < len(it.buf) {
-			e, n := decodeEntryInto(it.buf[it.pos:], it.keyBuf, it.valBuf)
+			e, n := decodeEntryInto(it.buf[it.pos:], it.keyBuf, it.valBuf, r.ver >= 4)
 			if n <= 0 {
 				return nil, fmt.Errorf("sst: bad block: %w", core.ErrCorrupt)
 			}

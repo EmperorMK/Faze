@@ -156,7 +156,10 @@ func main() {
 				levels = append(levels, map[string]any{"level": l.Level, "files": l.Files, "bytes": l.Bytes})
 			}
 			emit(map[string]any{"levels": levels, "wal_bytes": st.WALBytes,
-				"memtable_bytes": st.MemtableBytes, "visible_seq": st.VisibleSeq})
+				"memtable_bytes": st.MemtableBytes, "visible_seq": st.VisibleSeq,
+				"l0_files": st.L0Files, "compact_pending": st.CompactPending,
+				"oldest_snapshot_seq": st.OldestSnapshotSeq,
+				"tombstones":          st.Tombstones, "tombstone_bytes": st.TombstoneBytes})
 			return
 		}
 		fmt.Print(st.String())
@@ -174,6 +177,13 @@ func main() {
 		ents, err := nd.Scan(nil, nil)
 		fatal(err)
 		fmt.Printf("%d keys visible\n", len(ents))
+	case "compact":
+		if len(args) == 2 && args[1] == "--full" {
+			d.CompactFull()
+			fmt.Println("compacted every level down to the bottom")
+			return
+		}
+		usage()
 	case "bench":
 		need(args, 2)
 		n, err := strconv.Atoi(args[1])
@@ -314,6 +324,7 @@ func usage() {
   faze --dir DIR delete KEY
   faze --dir DIR scan START END
   faze --dir DIR stats
+  faze --dir DIR compact --full   compact every level down to the bottom
   faze --dir DIR backup DSTDIR
   faze --dir DIR restore BACKUPDIR NEWDIR
   faze --dir DIR bench N

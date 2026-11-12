@@ -88,11 +88,11 @@ func FuzzDecodeEntry(f *testing.F) {
 	f.Add([]byte(nil))
 	f.Add([]byte{0x01, 0x02, 0x03})
 	f.Fuzz(func(t *testing.T, b []byte) {
-		e, n := decodeEntry(b)
+		e, n := decodeEntry(b, false)
 		if n < 0 || n > len(b) {
 			t.Fatalf("decodeEntry offset out of range: %d > %d", n, len(b))
 		}
-		_, _ = decodeGet(b, []byte("a"), 1)
+		_, _ = decodeGet(b, []byte("a"), 1, false)
 		_ = e
 	})
 }

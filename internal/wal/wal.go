@@ -40,6 +40,14 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 const headerSize = 8 // crc + length
 
+// walV4Flag marks a record whose entries carry an 8-byte write time
+// after their value. It rides the top bit of nentries, which stays
+// well under 2^31 in any real batch, so a reader can tell v4 records
+// from pre-v4 ones with no file header change. Pre-v4 WAL files (and
+// pre-v4 records in any file) decode with write time 0, i.e. unknown:
+// such entries are never age-expired.
+const walV4Flag = uint32(1) << 31
+
 // Record is one batch to append: a commit sequence plus its entries.
 type Record struct {
 	Seq     uint64
@@ -408,13 +416,14 @@ func (w *WAL) appendLocked(rec Record) error {
 	start := len(w.buf)
 	w.buf = append(w.buf, 0, 0, 0, 0, 0, 0, 0, 0) // crc + length placeholder
 	w.buf = binary.LittleEndian.AppendUint64(w.buf, rec.Seq)
-	w.buf = binary.LittleEndian.AppendUint32(w.buf, uint32(len(rec.Entries)))
+	w.buf = binary.LittleEndian.AppendUint32(w.buf, walV4Flag|uint32(len(rec.Entries)))
 	for _, e := range rec.Entries {
 		w.buf = append(w.buf, e.Kind)
 		w.buf = binary.LittleEndian.AppendUint32(w.buf, uint32(len(e.Key)))
 		w.buf = append(w.buf, e.Key...)
 		w.buf = binary.LittleEndian.AppendUint32(w.buf, uint32(len(e.Value)))
 		w.buf = append(w.buf, e.Value...)
+		w.buf = binary.LittleEndian.AppendUint64(w.buf, uint64(e.WriteTime))
 	}
 	payload := w.buf[start+headerSize:]
 	crc := crc32.Checksum(payload, crcTable)
@@ -631,6 +640,8 @@ func decodeRecord(p []byte) (Record, error) {
 	}
 	seq := binary.LittleEndian.Uint64(p[0:8])
 	n := binary.LittleEndian.Uint32(p[8:12])
+	v4 := n&walV4Flag != 0
+	n &^= walV4Flag
 	p = p[12:]
 	rec := Record{Seq: seq, Entries: make([]core.Entry, 0, n)}
 	for i := uint32(0); i < n; i++ {
@@ -652,6 +663,13 @@ func decodeRecord(p []byte) (Record, error) {
 		}
 		e.Value = append([]byte(nil), p[:vlen]...)
 		p = p[vlen:]
+		if v4 {
+			if len(p) < 8 {
+				return Record{}, errors.New("short entry write time")
+			}
+			e.WriteTime = int64(binary.LittleEndian.Uint64(p))
+			p = p[8:]
+		}
 		e.Seq = seq
 		rec.Entries = append(rec.Entries, e)
 	}
