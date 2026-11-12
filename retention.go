@@ -224,7 +224,7 @@ func (d *DB) dropEmptySSTs() {
 	for lv, files := range d.levels {
 		var kept []string
 		for _, f := range files {
-			r, err := sst.Open(filepath.Join(d.opts.Dir, f), d.enc)
+			r, err := sst.Open(filepath.Join(d.opts.Dir, f), d.enc, d.opts.ReaderCacheBytes)
 			if err != nil {
 				kept = append(kept, f) // unreadable: open() surfaces it elsewhere
 				continue

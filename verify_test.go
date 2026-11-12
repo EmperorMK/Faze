@@ -218,7 +218,7 @@ func TestSSTFutureVersion(t *testing.T) {
 	if err := os.WriteFile(p, raw, 0644); err != nil {
 		t.Fatal(err)
 	}
-	_, err = sst.Open(p, nil)
+	_, err = sst.Open(p, nil, 0)
 	if !errors.Is(err, ErrFormat) {
 		t.Fatalf("sst.Open: %v (want ErrFormat)", err)
 	}

@@ -73,6 +73,12 @@ type Options struct {
 	// run back to back, so an L0 storm drains down the levels instead
 	// of moving one level per nudge.
 	MaxCompactionPasses int
+	// ReaderCacheBytes bounds each open SST reader's data-block
+	// cache. Readers serve blocks by pread through this cache
+	// instead of mapping whole files, so an open reader pins a few
+	// MB of memory, not its file's size. 0 or less = default (4 MiB
+	// per reader).
+	ReaderCacheBytes int64
 	// ReturnMemoryBytes: once this many bytes have been flushed since
 	// the last hand-back, faze returns freed heap spans to the OS (a
 	// GC + scavenge after the flush completes). The Go runtime holds
@@ -112,6 +118,9 @@ func (o *Options) fill() {
 	}
 	if o.MaxCompactionPasses <= 0 {
 		o.MaxCompactionPasses = 8
+	}
+	if o.ReaderCacheBytes <= 0 {
+		o.ReaderCacheBytes = 4 << 20
 	}
 }
 
@@ -653,7 +662,7 @@ func (d *DB) reader(name string) (*sst.Reader, func(), error) {
 		return e.r, func() { d.releaseReader(e) }, nil
 	}
 	d.readerMu.RUnlock()
-	r, err := sst.Open(filepath.Join(d.opts.Dir, name), d.enc)
+	r, err := sst.Open(filepath.Join(d.opts.Dir, name), d.enc, d.opts.ReaderCacheBytes)
 	if err != nil {
 		return nil, nil, err
 	}

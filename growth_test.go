@@ -88,9 +88,8 @@ type growthSample struct {
 	rssKB   uint64
 	memKB   uint64 // engine memtable bytes (from Stats)
 	readers int    // open SST readers held in the engine's cache
-	liveMM  int64  // sst readers holding an mmap right now
 	unclosd int64  // readers finalized without Close (a Close leak)
-	mapped  int64  // their total file bytes (mmaps stay resident)
+	mapped  int64  // open readers' total file bytes (held open, served by pread)
 	fileRSS uint64 // resident file-backed pages, from /proc/self/maps
 	anonRSS uint64 // resident anonymous pages (Go heap, stacks, arenas)
 	numGC   uint32
@@ -273,18 +272,17 @@ func TestSessionGrowth(t *testing.T) {
 		}
 		st := d.Stats()
 		nr, mapped := readerMap(d)
-		liveMM := sstpkg.LiveMmaps()
 		unclosed := sstpkg.UnclosedReaders()
 		fileKB, anonKB := memMapRSS()
 		s := growthSample{i + 1, sst, wal, newSST,
 			m.HeapAlloc >> 10, m.HeapSys >> 10, rssKB(), uint64(st.MemtableBytes) >> 10,
-			nr, liveMM, unclosed, mapped, fileKB, anonKB, m.NumGC}
+			nr, unclosed, mapped, fileKB, anonKB, m.NumGC}
 		samples = append(samples, s)
-		fmt.Fprintf(os.Stderr, "turn %4d: sst %6.1f MB (+%5.1f)  wal %5.1f  heap %6.1f (sys %6.1f)  rss %6.1f (file %6.1f anon %6.1f)  memtable %5.1f  readers %3d/%d unclosed %3d mmap %6.1f MB  gc %d\n",
+		fmt.Fprintf(os.Stderr, "turn %4d: sst %6.1f MB (+%5.1f)  wal %5.1f  heap %6.1f (sys %6.1f)  rss %6.1f (file %6.1f anon %6.1f)  memtable %5.1f  readers %3d unclosed %3d open %6.1f MB  gc %d\n",
 			s.turn, float64(s.sst)/(1<<20), float64(s.newSST)/(1<<20), float64(s.wal)/(1<<20),
 			float64(s.heapKB)/(1<<10), float64(s.heapSys)/(1<<10), float64(s.rssKB)/(1<<10),
 			float64(s.fileRSS)/(1<<10), float64(s.anonRSS)/(1<<10),
-			float64(s.memKB)/(1<<10), s.readers, s.liveMM, s.unclosd, float64(s.mapped)/(1<<20), s.numGC)
+			float64(s.memKB)/(1<<10), s.readers, s.unclosd, float64(s.mapped)/(1<<20), s.numGC)
 	}
 
 	// Report every 10th turn plus the first 5.

@@ -12,7 +12,6 @@ package sst
 import (
 	"runtime"
 	"sync/atomic"
-	"syscall"
 
 	"encoding/binary"
 	"errors"
@@ -94,16 +93,8 @@ func NewWriter(path string, blockSize int, cfg *encrypt.Config) (*Writer, error)
 	return w, nil
 }
 
-// liveMmaps counts sst Readers with an active mmap. It exists so
-// tooling can verify retired readers really get unmapped; it is not a
-// part of the file format.
-var liveMmaps atomic.Int64
-
-// LiveMmaps reports how many SST readers currently hold an mmap.
-func LiveMmaps() int64 { return liveMmaps.Load() }
-
-// unclosedReaders counts Readers the garbage collector finalized while
-// still holding an mmap, i.e. readers whose Close was never called.
+// unclosedReaders counts Readers the garbage collector finalized
+// without Close ever being called on them.
 var unclosedReaders atomic.Int64
 
 // UnclosedReaders reports how many Readers were finalized unclosed.
@@ -362,29 +353,85 @@ func lastKeyInBlock(b []byte) ([]byte, error) {
 
 // Reader reads one SST file. Index is memory-resident; blocks are read
 // on demand with a tiny cache.
+// blockCache is a per-reader cache of crc-verified data-block
+// payloads. Blocks enter after one pread and serve later reads from
+// memory, so a reader holds a bounded slice of its file instead of
+// the whole thing (the whole-file mmap this replaced pinned every
+// open file's full size in resident memory). Eviction is FIFO by
+// offset; a block larger than the capacity is never cached. A
+// returned slice stays valid even after eviction: the cache never
+// reuses buffers, so an iterator holding a block keeps it alive.
+type blockCache struct {
+	mu     sync.Mutex
+	blocks map[int64][]byte
+	order  []int64
+	total  int
+	cap    int
+}
+
+// defaultReaderCache is the per-reader data-block cache size.
+const defaultReaderCache = 4 << 20
+
+func newBlockCache(cacheBytes int64) *blockCache {
+	if cacheBytes <= 0 {
+		cacheBytes = defaultReaderCache
+	}
+	return &blockCache{blocks: make(map[int64][]byte), cap: int(cacheBytes)}
+}
+
+func (c *blockCache) get(off int64) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b, ok := c.blocks[off]
+	return b, ok
+}
+
+func (c *blockCache) put(off int64, b []byte) {
+	if len(b) > c.cap {
+		return // too big to cache; read fresh next time
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.blocks[off]; ok {
+		return
+	}
+	c.blocks[off] = b
+	c.order = append(c.order, off)
+	c.total += len(b)
+	for c.total > c.cap && len(c.order) > 0 {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		if blk, ok := c.blocks[oldest]; ok {
+			c.total -= len(blk)
+			delete(c.blocks, oldest)
+		}
+	}
+}
+
 type Reader struct {
 	f            *os.File
-	mm           []byte // whole file mapped read-only; blocks are subslices
 	index        []indexEntry
 	count        uint64
 	minSeq       uint64
 	maxSeq       uint64
 	ver          uint64 // file format version (entries carry a write time at >= 4)
 	mu           sync.Mutex
-	checked      map[int64]bool // block offsets already crc-verified
 	maxSeqInFile uint64
 	bloom        []byte // lazily loaded bloom payload (k byte + bits)
 	bloomOff     int64
 	bloomLen     uint64
 	firstKey     []byte
 	fc           *encrypt.FileCipher // at-rest decryption; nil = plaintext file
-	lastDecOff   int64               // single-entry decrypted-block cache
-	lastDec      []byte
+	cache        *blockCache         // bounded cache of crc-verified data blocks
+	closed       bool                // set by Close; the finalizer counts misses
 }
 
 // Open opens an SST file for reading. cfg decrypts an encrypted file;
 // a nil cfg on an encrypted file is refused (encrypt.ErrEncrypted).
-func Open(path string, cfg *encrypt.Config) (*Reader, error) {
+// cacheBytes bounds the reader's data-block cache (<=0 = default). A
+// reader serves blocks by pread through that cache instead of mapping
+// the whole file, so an open reader pins a few MB, not its file's size.
+func Open(path string, cfg *encrypt.Config, cacheBytes int64) (*Reader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -399,31 +446,31 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 		f.Close()
 		return nil, fmt.Errorf("sst: %s too small: %w", path, core.ErrCorrupt)
 	}
-	// Map the whole file: blocks are served as subslices with zero
-	// copying, and the OS page cache is the block cache.
-	mm, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
-	if err != nil {
+	// Read the footer from the file tail. Legacy v1/v2 footers (64
+	// bytes, 7 fields, no flags) are checked first: their magic sits
+	// in the last 64 bytes, which for a v3 file is the footer's field
+	// area and never matches the magic.
+	if size < footerSize {
 		f.Close()
-		return nil, fmt.Errorf("sst: %s mmap: %w", path, err)
+		return nil, fmt.Errorf("sst: %s too small: %w", path, core.ErrCorrupt)
 	}
-	liveMmaps.Add(1)
+	tail := make([]byte, footerSize)
+	if _, err := f.ReadAt(tail, size-int64(footerSize)); err != nil {
+		f.Close()
+		return nil, err
+	}
 	var foot []byte
 	var ver uint64
-	// Legacy v1/v2 footer (64 bytes, 7 fields, no flags) is checked
-	// first: its magic sits in the last 64 bytes, which for a v3 file
-	// is the footer's field area and never matches the magic.
-	legacy := size >= 64
-	if legacy {
-		lf := mm[size-64:]
-		for i := 0; i < 8; i++ {
-			if lf[i] != magic[i] {
-				legacy = false
-				break
-			}
+	legacy := true
+	lf := tail[footerSize-64:]
+	for i := 0; i < 8; i++ {
+		if lf[i] != magic[i] {
+			legacy = false
+			break
 		}
 	}
 	if legacy {
-		foot = mm[size-64:]
+		foot = lf
 		ver = binary.LittleEndian.Uint64(foot[8:16])
 		if ver >= 3 {
 			// A v3 footer is footerSize bytes with its magic at
@@ -443,11 +490,7 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 			return nil, fmt.Errorf("sst: %s bad format version: %w", path, core.ErrCorrupt)
 		}
 	} else {
-		if size < footerSize {
-			f.Close()
-			return nil, fmt.Errorf("sst: %s too small: %w", path, core.ErrCorrupt)
-		}
-		foot = mm[size-footerSize:]
+		foot = tail
 		for i := 0; i < 8; i++ {
 			if foot[i] != magic[i] {
 				f.Close()
@@ -482,18 +525,28 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 				f.Close()
 				return nil, fmt.Errorf("sst: %s: %w", path, encrypt.ErrEncrypted)
 			}
-			hl, herr := encrypt.HeaderLen(mm[:16])
+			var prefix [16]byte
+			if _, perr := f.ReadAt(prefix[:], 0); perr != nil {
+				f.Close()
+				return nil, perr
+			}
+			hl, herr := encrypt.HeaderLen(prefix[:])
 			if herr != nil {
 				f.Close()
 				return nil, fmt.Errorf("sst: %s: %w", path, herr)
 			}
-			if fc, err = cfg.OpenFile(mm[:hl], encrypt.ScopeSST); err != nil {
+			hdr := make([]byte, hl)
+			if _, rerr := f.ReadAt(hdr, 0); rerr != nil {
+				f.Close()
+				return nil, rerr
+			}
+			if fc, err = cfg.OpenFile(hdr, encrypt.ScopeSST); err != nil {
 				f.Close()
 				return nil, fmt.Errorf("sst: %s: %w", path, err)
 			}
 		}
 	}
-	indexPayload, err := checksummedFrom(mm, int64(indexOffset), fc, encrypt.BlockIndex)
+	indexPayload, err := readChecksummed(f, int64(indexOffset), fc, encrypt.BlockIndex)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("sst: %s index: %w", path, err)
@@ -530,42 +583,16 @@ func Open(path string, cfg *encrypt.Config) (*Reader, error) {
 		pos += 12
 		metas = append(metas, indexEntry{lastKey: k, offset: int64(off), size: sz})
 	}
-	r := &Reader{f: f, mm: mm, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
-		bloomOff: bloomOff, bloomLen: bloomLen, checked: make(map[int64]bool), fc: fc}
-	// Diagnostic: a Reader finalized while still mapped means a Close
-	// was skipped somewhere. Tooling counts these.
+	r := &Reader{f: f, cache: newBlockCache(cacheBytes), index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
+		bloomOff: bloomOff, bloomLen: bloomLen, fc: fc}
+	// Diagnostic: a Reader finalized without Close means a leak.
+	// Tooling counts these.
 	runtime.SetFinalizer(r, func(r *Reader) {
-		if r.mm != nil {
+		if !r.closed {
 			unclosedReaders.Add(1)
 		}
 	})
 	return r, nil
-}
-
-// checksummedFrom validates and returns the payload of a crc-prefixed
-// block inside an mmap'd file. With a file cipher set, the payload is
-// ciphertext: CRC covers the ciphertext bytes (cheap torn-block check),
-// then the block is decrypted under the AAD bound to its kind+offset.
-func checksummedFrom(mm []byte, off int64, fc *encrypt.FileCipher, kind byte) ([]byte, error) {
-	if off < 0 || off+8 > int64(len(mm)) {
-		return nil, errors.New("sst: block out of range")
-	}
-	length := binary.LittleEndian.Uint32(mm[off+4 : off+8])
-	if off+8+int64(length) > int64(len(mm)) {
-		return nil, errors.New("sst: block out of range")
-	}
-	payload := mm[off+8 : off+8+int64(length)]
-	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(mm[off:off+4]) {
-		return nil, fmt.Errorf("sst: checksum mismatch: %w", core.ErrCorrupt)
-	}
-	if fc != nil {
-		plain, err := fc.Open(payload, encrypt.BlockAAD(kind, uint64(off)))
-		if err != nil {
-			return nil, fmt.Errorf("sst: block decrypt: %w", err)
-		}
-		return plain, nil
-	}
-	return payload, nil
 }
 
 // MayContain reports whether the file's bloom filter says the key may be
@@ -648,13 +675,11 @@ func readChecksummed(f *os.File, off int64, fc *encrypt.FileCipher, kind byte) (
 	return payload, nil
 }
 
-// Close closes the file.
+// Close closes the file and drops the block cache.
 func (r *Reader) Close() error {
-	if r.mm != nil {
-		syscall.Munmap(r.mm)
-		r.mm = nil
-		liveMmaps.Add(-1)
-	}
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
 	return r.f.Close()
 }
 
@@ -671,39 +696,20 @@ func (r *Reader) FindBlock(key []byte) int {
 	})
 }
 
-// Block loads (and caches) block i's payload. On an encrypted file the
-// block is decrypted per call; a single-entry cache keeps repeated
-// point lookups into one hot block from re-decrypting.
+// Block loads (and caches) block i's payload. Blocks are pread and
+// crc-verified on first use, then served from the reader's bounded
+// cache (plaintext and decrypted ciphertext alike); a block bigger
+// than the cache capacity is read fresh on every call.
 func (r *Reader) Block(i int) ([]byte, error) {
 	ie := r.index[i]
-	r.mu.Lock()
-	seen := r.checked[ie.offset]
-	if seen && r.fc != nil && r.lastDecOff == ie.offset {
-		b := r.lastDec
-		r.mu.Unlock()
+	if b, ok := r.cache.get(ie.offset); ok {
 		return b, nil
 	}
-	r.mu.Unlock()
-	if seen && r.fc == nil {
-		// Subslice straight into the mmap; crc was verified once.
-		off := ie.offset
-		length := binary.LittleEndian.Uint32(r.mm[off+4 : off+8])
-		return r.mm[off+8 : off+8+int64(length)], nil
-	}
-	b, err := checksummedFrom(r.mm, ie.offset, r.fc, encrypt.BlockData)
+	b, err := readChecksummed(r.f, ie.offset, r.fc, encrypt.BlockData)
 	if err != nil {
 		return nil, err
 	}
-	r.mu.Lock()
-	if len(r.checked) > 4096 {
-		r.checked = make(map[int64]bool)
-	}
-	r.checked[ie.offset] = true
-	if r.fc != nil {
-		r.lastDecOff = ie.offset
-		r.lastDec = b
-	}
-	r.mu.Unlock()
+	r.cache.put(ie.offset, b)
 	return b, nil
 }
 

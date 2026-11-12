@@ -52,7 +52,7 @@ func FuzzOpen(f *testing.F) {
 		if err := os.WriteFile(path, data, 0644); err != nil {
 			t.Skip()
 		}
-		r, err := Open(path, nil)
+		r, err := Open(path, nil, 0)
 		if err != nil {
 			return
 		}
@@ -76,7 +76,7 @@ func TestOpenTruncatedV3Footer(t *testing.T) {
 	if err := os.WriteFile(path, data, 0644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Open(path, nil)
+	_, err := Open(path, nil, 0)
 	if !errors.Is(err, core.ErrCorrupt) {
 		t.Fatalf("want ErrCorrupt, got %v", err)
 	}
