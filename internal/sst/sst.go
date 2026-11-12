@@ -111,6 +111,69 @@ func (w *Writer) Add(e core.Entry) {
 		w.err = errors.New("sst: entries added out of order")
 		return
 	}
+	// Big-value write-through: at or above sstStreamThreshold (and on
+	// a plaintext file), stream the entry to disk as its own
+	// single-entry block without parking it in the block buffer, so
+	// neither the buffer nor a staging copy ever holds the whole
+	// value. The crc is computed over the caller's bytes in place.
+	// Encrypted files keep the buffered path: the cipher seals a
+	// whole payload. The partial block flushes first, with prevKey
+	// still naming its last entry.
+	encLen := uvarintLen(uint64(len(e.Key))) + len(e.Key) + 1 + uvarintLen(e.Seq) + 8 +
+		uvarintLen(uint64(len(e.Value))) + len(e.Value)
+	if encLen >= sstStreamThreshold && w.fc == nil {
+		if len(w.buf) > 0 {
+			w.flushBlock(len(w.buf), w.prevKey)
+			if w.err != nil {
+				return
+			}
+		}
+		newKey := w.first || !bytesEqual(w.prevKey, e.Key)
+		w.prevKey = append(w.prevKey[:0], e.Key...)
+		if newKey {
+			w.hashes = append(w.hashes, hashKey(e.Key))
+			if w.firstKey == nil {
+				w.firstKey = append([]byte(nil), e.Key...)
+			}
+		}
+		var hdr []byte
+		hdr = binary.AppendUvarint(hdr, uint64(len(e.Key)))
+		hdr = append(hdr, e.Key...)
+		hdr = append(hdr, e.Kind)
+		hdr = binary.AppendUvarint(hdr, e.Seq)
+		hdr = binary.LittleEndian.AppendUint64(hdr, uint64(e.WriteTime))
+		hdr = binary.AppendUvarint(hdr, uint64(len(e.Value)))
+		crc := crc32.Checksum(hdr, crcTable)
+		crc = crc32.Update(crc, crcTable, e.Value)
+		var out [8]byte
+		binary.LittleEndian.PutUint32(out[0:4], crc)
+		binary.LittleEndian.PutUint32(out[4:8], uint32(len(hdr)+len(e.Value)))
+		total := 8 + len(hdr) + len(e.Value)
+		if _, err := w.f.Write(out[:]); err != nil {
+			w.err = err
+			return
+		}
+		if _, err := w.f.Write(hdr); err != nil {
+			w.err = err
+			return
+		}
+		if _, err := w.f.Write(e.Value); err != nil {
+			w.err = err
+			return
+		}
+		blk := append([]byte(nil), e.Key...)
+		w.index = append(w.index, indexEntry{lastKey: blk, offset: w.offset, size: uint32(total)})
+		w.offset += int64(total)
+		w.count++
+		if e.Seq < w.minSeq {
+			w.minSeq = e.Seq
+		}
+		if e.Seq > w.maxSeq {
+			w.maxSeq = e.Seq
+		}
+		return
+	}
+
 	newKey := w.first || !bytesEqual(w.prevKey, e.Key)
 	w.prevKey = append(w.prevKey[:0], e.Key...)
 	if newKey {
@@ -260,6 +323,17 @@ func (w *Writer) Finish() error {
 }
 
 // hashKey is FNV-1a over the key bytes.
+// sstStreamThreshold is the encoded entry size at or above which the
+// writer streams the entry straight to the file as its own block
+// instead of buffering it. It matches the WAL's streaming threshold.
+const sstStreamThreshold = 4 << 20
+
+// uvarintLen returns the encoded width of a uvarint.
+func uvarintLen(x uint64) int {
+	var b [binary.MaxVarintLen64]byte
+	return binary.PutUvarint(b[:], x)
+}
+
 func hashKey(key []byte) uint64 {
 	const (
 		offset64 = 14695981039346656037

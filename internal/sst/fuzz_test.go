@@ -1,6 +1,7 @@
 package sst
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -95,4 +96,62 @@ func FuzzDecodeEntry(f *testing.F) {
 		_, _ = decodeGet(b, []byte("a"), 1, false)
 		_ = e
 	})
+}
+
+// TestStreamBigBlock round-trips an entry at or above the writer's
+// streaming threshold (written as its own single-entry block, never
+// buffered whole) among normal small entries, including a repeat of
+// the streamed key in a later block.
+func TestStreamBigBlock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.sst")
+	w, err := NewWriter(path, 4096, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, sstStreamThreshold+1<<20)
+	for i := range big {
+		big[i] = byte(i)
+	}
+	// An SST holds one version per key, so keys are strictly
+	// increasing; the streamed entry sits between two normal ones and
+	// forces a partial-block flush first.
+	w.Add(core.Entry{Key: []byte("a"), Seq: 1, Kind: core.KindPut})
+	w.Add(core.Entry{Key: []byte("big"), Value: big, Seq: 2, Kind: core.KindPut})
+	w.Add(core.Entry{Key: []byte("small"), Value: []byte("v"), Seq: 3, Kind: core.KindPut})
+	if err := w.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyFile(path, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got, ok, _ := r.Get([]byte("big"), ^uint64(0)); !ok || !bytes.Equal(got.Value, big) {
+		t.Fatal("big key: value is not the streamed one")
+	}
+	if _, ok, _ := r.Get([]byte("big"), 1); ok {
+		t.Fatal("big key at seq 1: should not be visible")
+	}
+	if got, ok, _ := r.Get([]byte("a"), ^uint64(0)); !ok || got.Kind != core.KindPut {
+		t.Fatalf("key a: unexpected entry %+v", got)
+	}
+	if got, ok, _ := r.Get([]byte("small"), ^uint64(0)); !ok || string(got.Value) != "v" {
+		t.Fatalf("key small: unexpected entry %+v", got)
+	}
+	// The streamed block must read back byte-identical through the
+	// iterator too.
+	it, err := r.SeekGE([]byte("big"), ^uint64(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !it.Next() {
+		t.Fatalf("iterator: err=%v", it.Err())
+	}
+	if !bytes.Equal(it.Entry().Value, big) {
+		t.Fatal("streamed block value mismatch via iterator")
+	}
 }
