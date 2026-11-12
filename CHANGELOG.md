@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 (2026-11-12)
 - Added the value log (`internal/vlog`, WiscKey-style value separation). With the default `Options.ValueLogThreshold` (4 MiB), a `Put` or stream write whose value is at or above the threshold is written once to an append-only log file beside the LSM tree, straight from the caller's bytes for plaintext stores (one sealed frame for encrypted stores), and the memtable, WAL and SSTables carry a 16-byte pointer instead of the bytes. Reads take one extra pread and verify the frame checksum before handing bytes out; compaction drops dead references, and a log file whose every record is unreferenced is deleted whole (files roll at 32 MiB so dead bytes stay bounded; a file an in-flight read still borrows is deleted on the sweeper's next tick). The memtable rotates on vlog bytes too, so pointer-only memtables still flush on schedule. On the growth recipe (200 turns of a ~17 MB record): peak heap 243 -> 35 MB, peak RSS 313 -> 130 MB, steady directory 96 -> 0 MB, GC pauses 585 -> 134 ms, and the run got faster, 34 -> 21 s (big values are no longer rewritten through the index). The streams recipe is unchanged (small values never touch the log). New tests cover roundtrip, reopen, torn-tail recovery, rollover, reclaim after overwrite, backup/restore, deletion and the encrypted path; `Stats` gained `VlogFiles` and `VlogBytes`.
 
 ## 1.0.0 (2026-11-12)
