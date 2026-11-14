@@ -246,6 +246,7 @@ func (d *DB) dropEmptySSTs() {
 			kept = append(kept, f)
 		}
 		d.levels[lv] = kept
+		d.bumpLevelGen(lv)
 	}
 	if len(removed) == 0 {
 		return
@@ -256,6 +257,9 @@ func (d *DB) dropEmptySSTs() {
 		// leave the files alone; the next sweep will retry.
 		d.levels = orig
 		d.manifest.Levels = orig
+		for lv := 1; lv < len(d.levels); lv++ {
+			d.bumpLevelGen(lv)
+		}
 		d.logf("open: empty-sst cleanup: manifest: %v", err)
 		return
 	}

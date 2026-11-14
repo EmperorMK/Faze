@@ -133,6 +133,10 @@ func (d *DB) compact(from, take int) {
 	d.levels[from] = kept0
 	d.levels[from+1] = append(d.levels[from+1], outputs...)
 	sort.Strings(d.levels[from+1])
+	d.bumpLevelGen(from + 1)
+	if from >= 1 {
+		d.bumpLevelGen(from)
+	}
 	if err := d.saveManifestLocked(); err != nil {
 		fmt.Fprintf(os.Stderr, "faze: compaction manifest: %v\n", err)
 		return

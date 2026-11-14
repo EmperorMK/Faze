@@ -2,6 +2,7 @@ package faze
 
 import (
 	"bytes"
+	"sync/atomic"
 
 	"gitlab.com/emperormk01/faze/internal/core"
 	"gitlab.com/emperormk01/faze/internal/memtable"
@@ -31,11 +32,11 @@ type Iterator struct {
 	have bool
 
 	// Overlay (Txn.Iterator): buffered writes win over storage.
-	overlay []core.Entry // live buffered puts, key-ordered
-	ovIdx   int
-	hide    map[string]struct{} // keys a buffered write shadows
-	pend    *core.Entry         // eligible storage entry not yet yielded
-	pendOwned bool              // pend's value is bytes the iterator allocated
+	overlay   []core.Entry // live buffered puts, key-ordered
+	ovIdx     int
+	hide      map[string]struct{} // keys a buffered write shadows
+	pend      *core.Entry         // eligible storage entry not yet yielded
+	pendOwned bool                // pend's value is bytes the iterator allocated
 
 	// keysOnly walks keys without materializing values: no value-log
 	// dereference, no value copies. Entry()'s Value is nil in this
@@ -92,7 +93,20 @@ func (d *DB) newIteratorAt(start, end []byte, at uint64) *Iterator {
 		return it
 	}
 	for lv := 1; lv < len(d.levels); lv++ {
-		if !addSources(append([]string(nil), d.levels[lv]...)) {
+		names := append([]string(nil), d.levels[lv]...)
+		files, sortedOK := d.sortedView(lv)
+		if !sortedOK {
+			names = append([]string(nil), d.levels[lv]...)
+			files, sortedOK = d.sortedLevel(lv, names, atomic.LoadInt64(&d.sortedGen[lv]))
+		}
+		if sortedOK {
+			lo, hi := spanWindow(files, start, end)
+			names = make([]string, 0, hi-lo)
+			for _, lf := range files[lo:hi] {
+				names = append(names, lf.name)
+			}
+		}
+		if !addSources(names) {
 			d.mu.RUnlock()
 			return it
 		}

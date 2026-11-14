@@ -202,6 +202,8 @@ type DB struct {
 	imms []*memtable.Memtable // rotated, waiting to flush (newest first)
 
 	levels       [][]string // file names per level (levels[0] = L0)
+	sortedViews []atomic.Pointer[levelView] // levels 1+: published first-key-sorted views
+	sortedGen   []int64                     // bumped on every level mutation (atomic access)
 	readers      map[string]*readerEntry
 	blockCache   *sst.Cache      // shared data-block pool every reader serves from
 	readerClock  atomic.Int64    // LRU tick for open-reader eviction
@@ -264,6 +266,8 @@ func Open(opts Options) (*DB, error) {
 		enc:         opts.Encryption,
 		manifest:    m,
 		levels:      m.Levels,
+		sortedViews: make([]atomic.Pointer[levelView], len(m.Levels)),
+		sortedGen:   make([]int64, len(m.Levels)),
 		readers:     make(map[string]*readerEntry),
 		blockCache:  sst.NewCache(opts.BlockCacheBytes),
 		conflicts:   make(map[string]uint64),
@@ -846,9 +850,50 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 			return de, true, derr
 		}
 	}
-	// Deeper levels: files do not overlap; range + bloom filters skip
-	// files that cannot hold the key.
+	// Deeper levels: files do not overlap. The level's files are kept
+	// sorted by first key with cached spans, so one binary search finds
+	// the file that can hold the key; without the sorted view, walk the
+	// level linearly with per-file checks.
 	for lv := 1; lv < len(d.levels); lv++ {
+		files, sortedOK := d.sortedView(lv)
+		if !sortedOK {
+			gen0 := atomic.LoadInt64(&d.sortedGen[lv])
+			names := append([]string(nil), d.levels[lv]...)
+			files, sortedOK = d.sortedLevel(lv, names, gen0)
+		}
+		if sortedOK {
+			idx := sort.Search(len(files), func(i int) bool {
+				return (core.Entry{Key: files[i].first}).CompareKey(key) > 0
+			})
+			for j := idx - 1; j >= 0; j-- {
+				if (core.Entry{Key: files[j].last}).CompareKey(key) < 0 {
+					break // the span ends before the key
+				}
+				r, release, err := d.reader(files[j].name)
+				if err != nil {
+					return core.Entry{}, false, err
+				}
+				releases = append(releases, release)
+				if !r.MayContain(key) {
+					if (core.Entry{Key: files[j].last}).CompareKey(key) > 0 {
+						break // key strictly inside this span: no other file can hold it
+					}
+					continue
+				}
+				if e, gok, err := r.Get(key, at); err != nil {
+					return core.Entry{}, false, err
+				} else if gok {
+					de, derr := d.derefVLog(derefCopy(e))
+					return de, true, derr // owned bytes; see above
+				}
+				if (core.Entry{Key: files[j].last}).CompareKey(key) > 0 {
+					break
+				}
+				// last == key: a size split can share one boundary key
+				// across two files; keep walking.
+			}
+			continue
+		}
 		for _, f := range d.levels[lv] {
 			r, release, err := d.reader(f)
 			if err != nil {
@@ -875,6 +920,111 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 		}
 	}
 	return core.Entry{}, false, nil
+}
+
+// levelFile pairs a level's file name with its key span, cached so the
+// read path can binary-search a level instead of walking it file by
+// file.
+type levelFile struct {
+	name        string
+	first, last []byte
+}
+
+// bumpLevelGen records a mutation of a level's file list. A sorted view
+// rebuilt from an older generation is never published: sortedLevel
+// checks the generation again before storing.
+func (d *DB) bumpLevelGen(lv int) {
+	if lv >= 1 && lv < len(d.sortedGen) {
+		atomic.AddInt64(&d.sortedGen[lv], 1)
+	}
+}
+
+// fileBounds reads a file's smallest and largest key through a
+// throwaway reader: the first key decodes from block 0, the last comes
+// off the index. Nothing stays cached or mapped.
+func (d *DB) fileBounds(name string) (first, last []byte, err error) {
+	r, err := sst.Open(filepath.Join(d.opts.Dir, name), d.enc, -1)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer r.Close()
+	first = append([]byte(nil), r.FirstKey()...)
+	last = append([]byte(nil), r.LastKey()...)
+	if first == nil || last == nil {
+		return nil, nil, fmt.Errorf("sst %s: unreadable bounds", name)
+	}
+	return first, last, nil
+}
+
+// levelView is a published sorted view of one level: its files with
+// cached key spans, sorted by first key, tagged with the level
+// generation it was built from.
+type levelView struct {
+	gen   int64
+	files []levelFile
+}
+
+// sortedView returns the published sorted view for level lv when its
+// generation still matches the level's current one. It touches no
+// locks and allocates nothing, so it is the hot path.
+func (d *DB) sortedView(lv int) ([]levelFile, bool) {
+	if lv < 0 || lv >= len(d.sortedViews) {
+		return nil, false
+	}
+	if v := d.sortedViews[lv].Load(); v != nil && v.gen == atomic.LoadInt64(&d.sortedGen[lv]) {
+		return v.files, true
+	}
+	return nil, false
+}
+
+// sortedLevel returns level lv's files sorted by first key with cached
+// spans. names and gen0 are the caller's snapshot of d.levels[lv] and
+// its generation, taken under d.mu.RLock. The fast path serves a
+// published view whose generation still matches; otherwise the view is
+// rebuilt (file I/O) and published only when the level has not moved
+// since the snapshot. ok is false when the level moved mid-build or a
+// file could not be read; callers fall back to the linear walk. No
+// locks are taken here, so it is safe to call while holding d.mu.RLock.
+func (d *DB) sortedLevel(lv int, names []string, gen0 int64) (files []levelFile, ok bool) {
+	if lv < 0 || lv >= len(d.sortedViews) {
+		return nil, false
+	}
+	if v := d.sortedViews[lv].Load(); v != nil && v.gen == atomic.LoadInt64(&d.sortedGen[lv]) {
+		return v.files, true
+	}
+	built := make([]levelFile, 0, len(names))
+	for _, name := range names {
+		first, last, err := d.fileBounds(name)
+		if err != nil {
+			return nil, false
+		}
+		built = append(built, levelFile{name: name, first: first, last: last})
+	}
+	sort.Slice(built, func(i, j int) bool {
+		return (core.Entry{Key: built[i].first}).CompareKey(built[j].first) < 0
+	})
+	if atomic.LoadInt64(&d.sortedGen[lv]) != gen0 {
+		return nil, false // the level moved mid-build
+	}
+	d.sortedViews[lv].Store(&levelView{gen: gen0, files: built})
+	return built, true
+}
+
+// spanWindow returns the [lo, hi) slice of a first-key-sorted file list
+// whose spans can intersect [start, end] (nil end = unbounded). Under
+// the level non-overlap invariant the last keys are sorted too, so both
+// bounds are binary searches.
+func spanWindow(files []levelFile, start, end []byte) (int, int) {
+	lo := sort.Search(len(files), func(i int) bool {
+		return (core.Entry{Key: files[i].last}).CompareKey(start) >= 0
+	})
+	hi := len(files)
+	if end != nil {
+		hi = sort.Search(len(files), func(i int) bool {
+			return (core.Entry{Key: files[i].first}).CompareKey(end) > 0
+		})
+	}
+	return lo, hi
 }
 
 // readerEntry wraps a cached SST reader with a borrow count. A
@@ -1054,6 +1204,35 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 		rank++
 	}
 	for lv := 1; lv < len(d.levels); lv++ {
+		files, sortedOK := d.sortedView(lv)
+		if !sortedOK {
+			gen0 := atomic.LoadInt64(&d.sortedGen[lv])
+			names := append([]string(nil), d.levels[lv]...)
+			files, sortedOK = d.sortedLevel(lv, names, gen0)
+		}
+		if sortedOK {
+			lo, hi := spanWindow(files, start, end)
+			for _, lf := range files[lo:hi] {
+				r, release, err := d.reader(lf.name)
+				if err != nil {
+					d.mu.RUnlock()
+					return nil, err
+				}
+				releases = append(releases, release)
+				it, err := r.SeekGE(start, at)
+				if err != nil {
+					d.mu.RUnlock()
+					return nil, err
+				}
+				if os.Getenv("FAZE_TRACE") != "" {
+					minS, maxS := r.SeqRange()
+					fmt.Fprintf(os.Stderr, "TRACE scan src %s count=%d seq=[%d,%d] nblocks=%d\n", lf.name, r.Count(), minS, maxS, r.NumBlocks())
+				}
+				srcs = append(srcs, &src{it: it, rank: rank})
+				rank++
+			}
+			continue
+		}
 		for _, f := range d.levels[lv] {
 			r, release, err := d.reader(f)
 			if err != nil {
