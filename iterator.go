@@ -46,9 +46,9 @@ type Iterator struct {
 	pinSeq uint64 // read point registered in db.snaps; released on Close
 	pinned bool   // true whenever pinSeq was registered, even at seq 0
 
-	// releases frees the SST reader borrows this iterator holds; run
-	// once, at Close.
-	releases []func()
+	// releases holds the SST reader entries this iterator borrows;
+	// released once, at Close.
+	releases []*readerEntry
 }
 
 // newIteratorAt assembles the merged source list at read sequence at.
@@ -301,8 +301,8 @@ func (it *Iterator) Close() {
 		it.m.Close()
 		it.m = nil
 	}
-	for _, f := range it.releases {
-		f()
+	for _, e := range it.releases {
+		e.release()
 	}
 	it.releases = nil
 	if it.pinned && it.db != nil {

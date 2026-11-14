@@ -75,7 +75,7 @@ func (d *DB) compact(from, take int) {
 	d.mu.RUnlock()
 
 	readers := make([]*sst.Reader, 0, len(srcFiles)+len(next))
-	var releases []func()
+	var releases []*readerEntry
 	defer func() { runReleases(releases) }()
 	var err error
 	for _, f := range srcFiles {
@@ -147,14 +147,15 @@ func (d *DB) compact(from, take int) {
 	// Retire the readers of the removed files: an mmap must not stay
 	// resident after its file dies. A reader with no borrow out is
 	// unmapped now; one still borrowed (an open iterator over it) is
-	// unmapped by the borrower's release.
+	// unmapped by the borrower's release. The retired bit rides in the
+	// top bit of refs, so the borrower's release stays lock-free.
 	d.readerMu.Lock()
 	var dead []*readerEntry
 	for f := range removed {
 		if e := d.readers[f]; e != nil {
-			e.retired = true
 			delete(d.readers, f)
-			if e.refs.Load() == 0 {
+			d.readerCount.Add(-1)
+			if e.refs.Add(readerRetired) == readerRetired {
 				dead = append(dead, e)
 			}
 		}
@@ -215,7 +216,7 @@ func contains(list []string, s string) bool {
 
 // pickOverlapping selects next-level files whose key ranges overlap the
 // source files'.
-func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, []func(), error) {
+func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, []*readerEntry, error) {
 	if len(next) == 0 {
 		return nil, nil, nil, nil
 	}
@@ -235,14 +236,14 @@ func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, 
 		}
 		it.Close()
 		last := r.LastKey()
-		release()
+		release.release()
 		if hi == nil || (core.Entry{Key: last}).CompareKey(hi) > 0 {
 			hi = append([]byte(nil), last...)
 		}
 	}
 	var out []*sst.Reader
 	var pickedNames []string
-	var releases []func()
+	var releases []*readerEntry
 	for _, f := range next {
 		r, release, err := d.reader(f)
 		if err != nil {
@@ -263,7 +264,7 @@ func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, 
 			releases = append(releases, release)
 			pickedNames = append(pickedNames, f)
 		} else {
-			release()
+			release.release()
 		}
 	}
 	return out, pickedNames, releases, nil

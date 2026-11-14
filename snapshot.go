@@ -213,7 +213,7 @@ func Restore(backupDir, dbDir string, opts Options) (*DB, error) {
 func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	var releases []func()
+	var releases []*readerEntry
 	defer func() { runReleases(releases) }()
 	files := append([]string(nil), d.levels[0]...)
 	sortFilesDesc(files)
