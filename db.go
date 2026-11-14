@@ -627,7 +627,18 @@ func (d *DB) Put(key, value []byte) error {
 	d.pruneConflicts()
 	d.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	d.commitMu.Unlock()
-	e := core.Entry{Key: append([]byte(nil), key...), Value: append([]byte(nil), value...), Seq: seq}
+	e := core.Entry{Key: append([]byte(nil), key...), Seq: seq}
+	// A value the commit separates into the value log never needs the
+	// upfront copy: the log writes its own bytes and the memtable keeps
+	// only the 16-byte pointer. Inline values are copied here, because
+	// the memtable node references them and the caller is free to
+	// reuse the buffer once Put returns. The condition mirrors
+	// commit's separation check exactly.
+	if d.vlog != nil && int64(len(value)) >= d.opts.ValueLogThreshold {
+		e.Value = value
+	} else {
+		e.Value = append([]byte(nil), value...)
+	}
 	if len(value) == 0 {
 		e.Kind = core.KindTomb
 	} else {
@@ -807,7 +818,7 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 		} else if ok {
 			// SST entries subslice into the mmap; the borrow dies at
 			// this return, so hand back owned bytes.
-			de, derr := d.derefVLog(copyEntry(e))
+			de, derr := d.derefVLog(derefCopy(e))
 			return de, true, derr
 		}
 	}
@@ -834,7 +845,7 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 			if e, ok, err := r.Get(key, at); err != nil {
 				return core.Entry{}, false, err
 			} else if ok {
-				de, derr := d.derefVLog(copyEntry(e))
+				de, derr := d.derefVLog(derefCopy(e))
 				return de, true, derr // owned bytes; see above
 			}
 		}
@@ -1062,21 +1073,51 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 		if e.IsTomb() {
 			continue
 		}
+		derefed := false
 		if e.Kind == core.KindVPut {
 			de, err := d.derefVLog(e)
 			if err != nil {
 				return nil, err
 			}
 			e = de
+			derefed = true // the value is bytes just read from the log
 		}
-		// Iterator buffers are reused; copy what we keep.
+		// Copy what we keep: the key always, the value only when it
+		// is not already a fresh allocation from the value log.
+		val := e.Value
+		if !derefed {
+			val = append([]byte(nil), e.Value...)
+		}
 		out = append(out, core.Entry{
 			Key:   append([]byte(nil), e.Key...),
-			Value: append([]byte(nil), e.Value...),
+			Value: val,
 			Seq:   e.Seq, Kind: e.Kind,
 		})
 	}
 	return out, nil
+}
+
+// Keys returns every live key in [start, end) at the current visible
+// sequence. Values are never materialized: the walk skips the
+// value-log dereference and the value copies, so tools that walk the
+// keyspace (SCAN, KEYS, DBSIZE) cost key-sized reads instead of one
+// full value read per key.
+func (d *DB) Keys(start, end []byte) ([][]byte, error) {
+	if d.closed.Load() {
+		return nil, ErrClosed
+	}
+	it := d.newIteratorAt(start, end, d.visibleSeq.Load())
+	it.keysOnly = true
+	it.pinned = true
+	d.snapMu.Lock()
+	d.snaps = append(d.snaps, it.at)
+	d.snapMu.Unlock()
+	defer it.Close()
+	out := make([][]byte, 0, 64)
+	for it.Next() {
+		out = append(out, append([]byte(nil), it.Entry().Key...))
+	}
+	return out, it.Err()
 }
 
 // Stats returns human-readable engine statistics.

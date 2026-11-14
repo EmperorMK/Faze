@@ -35,6 +35,12 @@ type Iterator struct {
 	ovIdx   int
 	hide    map[string]struct{} // keys a buffered write shadows
 	pend    *core.Entry         // eligible storage entry not yet yielded
+	pendOwned bool              // pend's value is bytes the iterator allocated
+
+	// keysOnly walks keys without materializing values: no value-log
+	// dereference, no value copies. Entry()'s Value is nil in this
+	// mode.
+	keysOnly bool
 
 	pinSeq uint64 // read point registered in db.snaps; released on Close
 	pinned bool   // true whenever pinSeq was registered, even at seq 0
@@ -115,6 +121,29 @@ func (d *DB) NewIterator(start, end []byte) *Iterator {
 	return it
 }
 
+// NewKeyIterator walks live keys in [start, end) at the current
+// visible sequence without materializing values: a keys-only pass
+// never dereferences value-log pointers and never copies value bytes,
+// so sweeping a large keyspace by key costs key-sized reads only.
+// Entry()'s Value is nil in this mode. Close it when done: it holds a
+// read point that holds back compaction.
+func (d *DB) NewKeyIterator(start, end []byte) *Iterator {
+	if d.closed.Load() {
+		return &Iterator{err: ErrClosed}
+	}
+	at := d.visibleSeq.Load()
+	it := d.newIteratorAt(start, end, at)
+	it.keysOnly = true
+	if it.err == nil {
+		d.snapMu.Lock()
+		d.snaps = append(d.snaps, at)
+		d.snapMu.Unlock()
+		it.pinSeq = at
+		it.pinned = true
+	}
+	return it
+}
+
 // Iterator walks live keys in [start, end) at the transaction's read
 // sequence, with the transaction's own writes overlaid: a buffered put
 // replaces what storage holds, a buffered delete hides the key.
@@ -166,14 +195,14 @@ func (it *Iterator) Next() bool {
 		}
 		if it.ovIdx < len(it.overlay) &&
 			(it.pend == nil || bytes.Compare(it.overlay[it.ovIdx].Key, it.pend.Key) < 0) {
-			it.yield(it.overlay[it.ovIdx])
+			it.yield(it.overlay[it.ovIdx], false)
 			it.ovIdx++
 			return true
 		}
 		if it.pend == nil {
 			return false
 		}
-		it.yield(*it.pend)
+		it.yield(*it.pend, it.pendOwned)
 		it.pend = nil
 		return true
 	}
@@ -211,21 +240,37 @@ func (it *Iterator) fetch() bool {
 			continue
 		}
 		ee := e
-		if ee.Kind == core.KindVPut {
+		owned := false
+		if ee.Kind == core.KindVPut && !it.keysOnly {
 			de, derr := it.db.derefVLog(ee)
 			if derr != nil {
 				it.err = derr
 				return false
 			}
 			ee = de
+			owned = true // derefVLog returned bytes it just allocated
 		}
 		it.pend = &ee
+		it.pendOwned = owned
 		return true
 	}
 }
 
-func (it *Iterator) yield(e core.Entry) {
-	it.cur = copyEntry(e)
+func (it *Iterator) yield(e core.Entry, owned bool) {
+	switch {
+	case it.keysOnly:
+		// Keys-only pass: values are never materialized, so none
+		// are copied.
+		it.cur = core.Entry{Key: append([]byte(nil), e.Key...), Seq: e.Seq, Kind: e.Kind, WriteTime: e.WriteTime}
+	case owned:
+		// The value is bytes this iterator just read from the value
+		// log, a fresh allocation nobody else writes: only the key
+		// needs a copy.
+		it.cur = e
+		it.cur.Key = append([]byte(nil), e.Key...)
+	default:
+		it.cur = copyEntry(e)
+	}
 	it.last = append(it.last[:0], e.Key...)
 	it.have = true
 }
@@ -258,6 +303,19 @@ func (it *Iterator) Close() {
 		}
 		it.db.snapMu.Unlock()
 	}
+}
+
+// derefCopy owns what a read-path caller keeps: the key always (the
+// reader borrow dies at return), the value only when it is inline
+// bytes. A value-log pointer needs no copy: derefVLog replaces it
+// with bytes freshly read from the log.
+func derefCopy(e core.Entry) core.Entry {
+	if e.Kind == core.KindVPut {
+		c := e
+		c.Key = append([]byte(nil), e.Key...)
+		return c
+	}
+	return copyEntry(e)
 }
 
 func copyEntry(e core.Entry) core.Entry {

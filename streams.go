@@ -118,7 +118,14 @@ func (d *DB) Append(key, value []byte) error {
 	d.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	d.commitMu.Unlock()
 	turnKey := streamTurnKey(key, seq)
-	e := core.Entry{Key: turnKey, Value: append([]byte(nil), value...), Seq: seq, Kind: core.KindPut}
+	e := core.Entry{Key: turnKey, Seq: seq, Kind: core.KindPut}
+	// Same ownership rule as Put: values the commit separates into the
+	// value log pass through uncopied; inline values are owned here.
+	if d.vlog != nil && int64(len(value)) >= d.opts.ValueLogThreshold {
+		e.Value = value
+	} else {
+		e.Value = append([]byte(nil), value...)
+	}
 	if err := d.commit([]core.Entry{e}, seq); err != nil {
 		d.applying.Add(-1)
 		return err
@@ -215,7 +222,7 @@ func (d *DB) streamSweep() error {
 	}
 	groups := map[string]*group{}
 	now := time.Now().UnixNano()
-	it := d.NewIterator(nil, nil)
+	it := d.NewKeyIterator(nil, nil)
 	defer it.Close()
 	for it.Next() {
 		e := it.Entry()

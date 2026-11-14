@@ -509,14 +509,14 @@ func (s *server) info(w *bufio.Writer) bool {
 	return bulk(w, []byte(b.String()))
 }
 
-// keyCount materializes the keyspace; fine at faze scale, noted in the
-// README.
+// keyCount counts live keys without reading values; the walk is still
+// O(keyspace) per call, noted in the README.
 func (s *server) keyCount() (int64, error) {
-	entries, err := s.db.Scan(nil, nil)
+	keys, err := s.db.Keys(nil, nil)
 	if err != nil {
 		return 0, err
 	}
-	return int64(len(entries)), nil
+	return int64(len(keys)), nil
 }
 
 func (s *server) keyExists(key []byte) (bool, error) {
@@ -550,13 +550,13 @@ func (s *server) deleteKeys(keys [][]byte) (int64, error) {
 
 // keysReply answers KEYS: every live key matching the glob pattern.
 func (s *server) keysReply(w *bufio.Writer, pattern string) bool {
-	entries, err := s.db.Scan(nil, nil)
+	all, err := s.db.Keys(nil, nil)
 	if err != nil {
 		return engineErr(w, err)
 	}
 	var keys []string
-	for _, e := range entries {
-		k := string(e.Key)
+	for _, raw := range all {
+		k := string(raw)
 		if pattern == "*" || globMatch(pattern, k) {
 			keys = append(keys, k)
 		}
@@ -580,14 +580,14 @@ func (s *server) keysReply(w *bufio.Writer, pattern string) bool {
 // that a full pass over a stable keyspace sees every key exactly once.
 // Documented in the README.
 func (s *server) scanReply(w *bufio.Writer, cursor, pattern string, count int) bool {
-	entries, err := s.db.Scan(nil, nil)
+	all, err := s.db.Keys(nil, nil)
 	if err != nil {
 		return engineErr(w, err)
 	}
 	idx, _ := strconv.Atoi(cursor) // parseScanArgs validated it as an integer
 	var page []string
-	for idx < len(entries) {
-		key := string(entries[idx].Key)
+	for idx < len(all) {
+		key := string(all[idx])
 		if pattern != "*" && pattern != "" && !globMatch(pattern, key) {
 			idx++
 			continue
@@ -599,7 +599,7 @@ func (s *server) scanReply(w *bufio.Writer, cursor, pattern string, count int) b
 		idx++
 	}
 	next := "0"
-	if idx < len(entries) {
+	if idx < len(all) {
 		next = strconv.Itoa(idx)
 	}
 	if err := resp.WriteArrayHeader(w, 2); err != nil {

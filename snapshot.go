@@ -181,11 +181,27 @@ func Restore(backupDir, dbDir string, opts Options) (*DB, error) {
 		if e.IsDir() {
 			return nil, fmt.Errorf("faze: unexpected dir in backup: %s", e.Name())
 		}
-		b, err := os.ReadFile(filepath.Join(backupDir, e.Name()))
+		src, err := os.Open(filepath.Join(backupDir, e.Name()))
 		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(filepath.Join(dbDir, e.Name()), b, 0o644); err != nil {
+		dst, err := os.Create(filepath.Join(dbDir, e.Name()))
+		if err != nil {
+			src.Close()
+			return nil, err
+		}
+		// Stream the copy instead of reading whole files into
+		// memory: a backup can hold SSTs far larger than the heap.
+		if _, err := io.Copy(dst, src); err != nil {
+			src.Close()
+			dst.Close()
+			return nil, err
+		}
+		if err := src.Close(); err != nil {
+			dst.Close()
+			return nil, err
+		}
+		if err := dst.Close(); err != nil {
 			return nil, err
 		}
 	}
@@ -208,7 +224,7 @@ func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool, error) {
 		}
 		releases = append(releases, release)
 		if e, ok, _ := r.Get(key, at); ok {
-			de, derr := d.derefVLog(copyEntry(e))
+			de, derr := d.derefVLog(derefCopy(e))
 			return de, true, derr // owned bytes; the borrow dies here
 		}
 	}
@@ -220,7 +236,7 @@ func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool, error) {
 			}
 			releases = append(releases, release)
 			if e, ok, _ := r.Get(key, at); ok {
-				de, derr := d.derefVLog(copyEntry(e))
+				de, derr := d.derefVLog(derefCopy(e))
 				return de, true, derr // owned bytes; the borrow dies here
 			}
 		}
