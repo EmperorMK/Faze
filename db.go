@@ -821,6 +821,22 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 			return core.Entry{}, false, err
 		}
 		releases = append(releases, release)
+		// L0 files overlap each other, but a key outside a file's own
+		// [FirstKey, LastKey] span cannot be in it, and the bloom
+		// filter says the same for keys inside the span. Both checks
+		// are in-memory; without them the walk decodes a block per
+		// file on every miss.
+		first := r.FirstKey()
+		if first != nil && (core.Entry{Key: key}).CompareKey(first) < 0 {
+			continue
+		}
+		last := r.LastKey()
+		if last != nil && (core.Entry{Key: key}).CompareKey(last) > 0 {
+			continue
+		}
+		if !r.MayContain(key) {
+			continue
+		}
 		if e, ok, err := r.Get(key, at); err != nil {
 			return core.Entry{}, false, err
 		} else if ok {
@@ -1018,6 +1034,17 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 			return nil, err
 		}
 		releases = append(releases, release)
+		// Skip files whose span cannot intersect [start, end]: a file
+		// entirely below start or entirely above end contributes
+		// nothing to the scan.
+		if last := r.LastKey(); last != nil && (core.Entry{Key: start}).CompareKey(last) > 0 {
+			continue
+		}
+		if end != nil {
+			if first := r.FirstKey(); first != nil && (core.Entry{Key: end}).CompareKey(first) < 0 {
+				continue
+			}
+		}
 		it, err := r.SeekGE(start, at)
 		if err != nil {
 			d.mu.RUnlock()
@@ -1034,6 +1061,15 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 				return nil, err
 			}
 			releases = append(releases, release)
+			// Same span skip as L0 above.
+			if last := r.LastKey(); last != nil && (core.Entry{Key: start}).CompareKey(last) > 0 {
+				continue
+			}
+			if end != nil {
+				if first := r.FirstKey(); first != nil && (core.Entry{Key: end}).CompareKey(first) < 0 {
+					continue
+				}
+			}
 			it, err := r.SeekGE(start, at)
 			if err != nil {
 				d.mu.RUnlock()
