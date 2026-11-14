@@ -86,7 +86,7 @@ func (o *Options) ApplyProfile(p Profile) error {
 		o.GroupCommitDelay = 0
 		o.BlockCacheBytes = 4 * mib
 		o.ValueLogThreshold = 512 * 1024
-		o.ReturnMemoryBytes = 32 * mib
+		o.MemoryLimitBytes = 256 * mib
 		o.MaxOpenReaders = 128
 	default:
 		return fmt.Errorf("unknown profile %q (valid: %s)", p, strings.Join(ValidProfiles(), ", "))

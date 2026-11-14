@@ -269,7 +269,14 @@ func (w *WAL) doCycle(force bool) error {
 drained:
 	pend := w.buf
 	w.buf = w.spare[:0]
-	w.spare = pend
+	if len(pend) > w.maxBuf {
+		// A record batch this large grew buf past the cap; keep the
+		// capacity only while it is in flight, then release it
+		// instead of parking it in the swap forever.
+		w.spare = nil
+	} else {
+		w.spare = pend
+	}
 	disk := w.size - int64(len(pend)) // file bytes before this cycle's write
 	werr := w.werr
 	var sticky bool
@@ -301,7 +308,11 @@ drained:
 	drained2:
 		pend2 := w.buf
 		w.buf = w.spare[:0]
-		w.spare = pend2
+		if len(pend2) > w.maxBuf {
+			w.spare = nil
+		} else {
+			w.spare = pend2
+		}
 		disk2 := w.size - int64(len(pend2))
 		w.mu.Unlock()
 		if len(pend2) > 0 {
@@ -575,6 +586,9 @@ func (w *WAL) appendEncryptedLocked(rec Record) error {
 	binary.LittleEndian.PutUint32(w.buf[start:start+4], crc32.Checksum(blob, crcTable))
 	binary.LittleEndian.PutUint32(w.buf[start+4:start+8], uint32(len(blob)))
 	w.size += int64(len(w.buf) - start)
+	if len(w.encbuf) > w.maxBuf {
+		w.encbuf = nil // the oversized scratch is not worth keeping
+	}
 	return nil
 }
 

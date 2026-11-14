@@ -1,7 +1,6 @@
 package faze
 
 import (
-	"runtime/debug"
 	"bytes"
 	"fmt"
 	"os"
@@ -144,17 +143,6 @@ func (d *DB) flushOldest() {
 			return
 		}
 		d.mu.Unlock()
-		// Hand freed heap spans back to the OS once enough has flushed
-		// since the last hand-back. The runtime parks freed memory for
-		// reuse, so a workload of big values otherwise keeps resident
-		// memory at its high-water mark.
-		if d.returnMemory > 0 {
-			d.flushedSince += oldest.SizeBytes()
-			if d.flushedSince >= d.returnMemory {
-				d.flushedSince = 0
-				debug.FreeOSMemory()
-			}
-		}
 		// WAL safe to empty once nothing is pending in memory.
 		d.mu.Lock()
 		pending := len(d.imms) > 0 || d.mem.SizeBytes() > 0

@@ -23,6 +23,10 @@ type Memtable struct {
 	count  atomic.Int64
 	rng    *rand.Rand
 	maxSeq atomic.Uint64
+
+	// prevBuf is Put's descent scratch: writers are serialized by rw,
+	// so one array serves every Put without a per-write allocation.
+	prevBuf [maxLevel]*node
 }
 
 type node struct {
@@ -62,7 +66,9 @@ func (m *Memtable) Put(e core.Entry) {
 	for level < maxLevel && m.rng.Intn(branch) == 0 {
 		level++
 	}
-	prev := make([]*node, maxLevel)
+	// Writers are serialized by m.rw.Lock, so the scratch array is
+	// safe to reuse: no per-write allocation for the descent path.
+	prev := m.prevBuf[:]
 	cur := m.head
 	for i := maxLevel - 1; i >= 1; i-- {
 		for cur.next[i] != nil && core.Compare(cur.next[i].e, e) < 0 {
@@ -81,7 +87,15 @@ func (m *Memtable) Put(e core.Entry) {
 	if n := prev[0].next0.Load(); n != nil && core.Compare(n.e, e) == 0 {
 		return // duplicate version
 	}
-	nn := &node{e: e, next: make([]*node, level)}
+	// Three quarters of nodes draw level 1 (p = 1/branch), and a
+	// level-1 node's next slice is never indexed: the level walks
+	// follow next[i] only on nodes that live in a level-i chain, which
+	// always have level > i, and a level-1 node lives only in the
+	// next0 chain. Leave next nil for them.
+	nn := &node{e: e}
+	if level > 1 {
+		nn.next = make([]*node, level)
+	}
 	old0 := prev[0].next0.Load()
 	nn.next0.Store(old0)
 	for i := 1; i < level; i++ {

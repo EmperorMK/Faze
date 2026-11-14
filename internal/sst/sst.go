@@ -637,8 +637,14 @@ func Open(path string, cfg *encrypt.Config, cacheBytes int64) (*Reader, error) {
 		return nil, fmt.Errorf("sst: %s bad index", path)
 	}
 	pos += n
-	var keys [][]byte
-	var metas []indexEntry
+	if count > uint64(len(indexPayload)) {
+		f.Close()
+		return nil, fmt.Errorf("sst: %s bad index", path)
+	}
+	// The index decodes in place: every block's last key stays a slice
+	// of indexPayload, which the entries keep alive. One allocation
+	// per open file instead of one per block.
+	metas := make([]indexEntry, count)
 	for i := uint64(0); i < count; i++ {
 		kl, n := binary.Uvarint(indexPayload[pos:])
 		if n <= 0 || pos+int(kl) > len(indexPayload) {
@@ -646,20 +652,18 @@ func Open(path string, cfg *encrypt.Config, cacheBytes int64) (*Reader, error) {
 			return nil, fmt.Errorf("sst: %s bad index", path)
 		}
 		pos += n
-		key := append([]byte(nil), indexPayload[pos:pos+int(kl)]...)
+		metas[i].lastKey = indexPayload[pos : pos+int(kl)]
 		pos += int(kl)
-		keys = append(keys, key)
 	}
 	// offsets+sizes follow
-	for _, k := range keys {
+	for i := range metas {
 		if len(indexPayload)-pos < 12 {
 			f.Close()
 			return nil, fmt.Errorf("sst: %s short index tail", path)
 		}
-		off := binary.LittleEndian.Uint64(indexPayload[pos:])
-		sz := binary.LittleEndian.Uint32(indexPayload[pos+8:])
+		metas[i].offset = int64(binary.LittleEndian.Uint64(indexPayload[pos:]))
+		metas[i].size = binary.LittleEndian.Uint32(indexPayload[pos+8:])
 		pos += 12
-		metas = append(metas, indexEntry{lastKey: k, offset: int64(off), size: sz})
 	}
 	r := &Reader{f: f, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
 		bloomOff: bloomOff, bloomLen: bloomLen, fc: fc}

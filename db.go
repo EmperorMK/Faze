@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -103,13 +104,21 @@ type Options struct {
 	// value disables that cap. Heads never expire.
 	StreamTurns  int
 	StreamMaxAge time.Duration
-	// ReturnMemoryBytes: once this many bytes have been flushed since
-	// the last hand-back, faze returns freed heap spans to the OS (a
-	// GC + scavenge after the flush completes). The Go runtime holds
-	// freed memory for reuse by default, so a burst of big values
-	// otherwise parks resident memory at its high-water mark. 0 means
-	// the default (64 MiB); a negative value disables the hand-back.
+	// ReturnMemoryBytes: deprecated. It drove the old flush hook that
+	// forced a full stop-the-world GC (FreeOSMemory) every so many
+	// flushed bytes; memory hand-back now runs through MemoryLimitBytes
+	// instead, which lets the runtime manage it without forced
+	// collections. The field is still accepted but has no effect.
 	ReturnMemoryBytes int64
+	// MemoryLimitBytes: a soft ceiling (Go's GOMEMLIMIT) on the memory
+	// the Go runtime keeps: as total runtime memory approaches the
+	// limit, GC runs more often and freed spans are handed back to the
+	// OS, so resident memory tracks the working set without forced
+	// stop-the-world collections. It is process-wide: it also bounds
+	// the rest of a host application's Go heap. 0 means disabled (the
+	// runtime's own default applies); a negative value also means
+	// disabled.
+	MemoryLimitBytes int64
 	// ValueLogThreshold: values of this many bytes or more are written
 	// to the value log (an append-only file beside the LSM tree) and
 	// the memtable and SSTables carry a 16-byte pointer instead of the
@@ -149,8 +158,8 @@ func (o *Options) fill() {
 	if o.StreamMaxAge == 0 {
 		o.StreamMaxAge = 30 * 24 * time.Hour
 	}
-	if o.ReturnMemoryBytes == 0 {
-		o.ReturnMemoryBytes = 64 << 20
+	if o.MemoryLimitBytes < 0 {
+		o.MemoryLimitBytes = 0
 	}
 	if o.BlockCacheBytes == 0 {
 		o.BlockCacheBytes = 32 << 20
@@ -192,8 +201,6 @@ type DB struct {
 	mem  *memtable.Memtable
 	imms []*memtable.Memtable // rotated, waiting to flush (newest first)
 
-	returnMemory int64      // flush bytes between OS hand-backs; 0 = disabled
-	flushedSince int64      // bytes flushed since the last hand-back (flushMu)
 	levels       [][]string // file names per level (levels[0] = L0)
 	readers      map[string]*readerEntry
 	blockCache   *sst.Cache      // shared data-block pool every reader serves from
@@ -267,10 +274,11 @@ func Open(opts Options) (*DB, error) {
 	if streamsBeforeOpen {
 		d.streamSeen.Store(true)
 	}
-	if opts.ReturnMemoryBytes < 0 {
-		opts.ReturnMemoryBytes = 0 // negative = disabled
+	if opts.MemoryLimitBytes > 0 {
+		// The soft limit is process-wide; honor an explicit option and
+		// leave the runtime's own default alone otherwise.
+		debug.SetMemoryLimit(opts.MemoryLimitBytes)
 	}
-	d.returnMemory = opts.ReturnMemoryBytes
 	// Exclusive lock on the data directory: a second process opening the
 	// same dir is refused instead of corrupting it (boltdb discipline).
 	lf, err := os.OpenFile(filepath.Join(opts.Dir, "LOCK"), os.O_CREATE|os.O_RDWR, 0o644)

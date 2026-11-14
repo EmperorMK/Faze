@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -274,5 +275,42 @@ func TestStreamLargeRecord(t *testing.T) {
 	}
 	if int64(good) != w.Size() {
 		t.Fatalf("replay good=%d, size=%d", good, w.Size())
+	}
+}
+
+// A record batch bigger than the pending-bytes cap grows buf past it;
+// after the cycle, that capacity must be released, not parked in the
+// swap buffer forever (a single huge write would otherwise hold two
+// oversized buffers for the life of the log).
+func TestSpareDropsOversizedBuffers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, err := Open(path, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetFlushThreshold(2 << 20) // maxBuf becomes 4 MiB
+	big := bytes.Repeat([]byte("x"), 6<<20)
+	rec := Record{Seq: 1, Entries: []core.Entry{{Key: []byte("k"), Value: big, Seq: 1, Kind: core.KindPut}}}
+	if err := w.Append(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	spare := cap(w.spare)
+	w.mu.Unlock()
+	if spare > w.maxBuf {
+		t.Fatalf("spare holds %d bytes, want <= maxBuf %d", spare, w.maxBuf)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, good, err := Replay(path, nil)
+	if err != nil || good == 0 || len(got) != 1 {
+		t.Fatalf("replay: %v good=%d n=%d", err, good, len(got))
+	}
+	if !bytes.Equal(got[0].Entries[0].Value, big) {
+		t.Fatal("big record came back wrong")
 	}
 }
