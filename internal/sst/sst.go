@@ -58,6 +58,7 @@ type Writer struct {
 	maxSeq    uint64
 	first     bool
 	prevKey   []byte
+	prevSeq   uint64
 	hashes    []uint64 // one hash per distinct key, for the bloom filter
 	firstKey  []byte
 	offset    int64
@@ -107,7 +108,7 @@ func (w *Writer) Add(e core.Entry) {
 	}
 	if w.first {
 		w.first = false
-	} else if core.Compare(e, core.Entry{Key: w.prevKey}) < 0 {
+	} else if core.Compare(e, core.Entry{Key: w.prevKey, Seq: w.prevSeq}) < 0 {
 		w.err = errors.New("sst: entries added out of order")
 		return
 	}
@@ -130,6 +131,7 @@ func (w *Writer) Add(e core.Entry) {
 		}
 		newKey := w.first || !bytesEqual(w.prevKey, e.Key)
 		w.prevKey = append(w.prevKey[:0], e.Key...)
+		w.prevSeq = e.Seq
 		if newKey {
 			w.hashes = append(w.hashes, hashKey(e.Key))
 			if w.firstKey == nil {
@@ -176,6 +178,7 @@ func (w *Writer) Add(e core.Entry) {
 
 	newKey := w.first || !bytesEqual(w.prevKey, e.Key)
 	w.prevKey = append(w.prevKey[:0], e.Key...)
+	w.prevSeq = e.Seq
 	if newKey {
 		w.hashes = append(w.hashes, hashKey(e.Key))
 		if w.firstKey == nil {

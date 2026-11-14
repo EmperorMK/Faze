@@ -570,13 +570,14 @@ func (w *WAL) streamFailed(disk int64, err error) error {
 func (w *WAL) appendEncryptedLocked(rec Record) error {
 	w.encbuf = w.encbuf[:0]
 	w.encbuf = binary.LittleEndian.AppendUint64(w.encbuf, rec.Seq)
-	w.encbuf = binary.LittleEndian.AppendUint32(w.encbuf, uint32(len(rec.Entries)))
+	w.encbuf = binary.LittleEndian.AppendUint32(w.encbuf, walV4Flag|uint32(len(rec.Entries)))
 	for _, e := range rec.Entries {
 		w.encbuf = append(w.encbuf, e.Kind)
 		w.encbuf = binary.LittleEndian.AppendUint32(w.encbuf, uint32(len(e.Key)))
 		w.encbuf = append(w.encbuf, e.Key...)
 		w.encbuf = binary.LittleEndian.AppendUint32(w.encbuf, uint32(len(e.Value)))
 		w.encbuf = append(w.encbuf, e.Value...)
+		w.encbuf = binary.LittleEndian.AppendUint64(w.encbuf, uint64(e.WriteTime))
 	}
 	off := uint64(w.size)
 	blob := w.enc.Seal(w.encbuf, encrypt.RecordAAD(off))

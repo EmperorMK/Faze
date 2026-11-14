@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"gitlab.com/emperormk01/faze/internal/core"
+	"gitlab.com/emperormk01/faze/internal/encrypt"
 )
 
 func TestAppendReplayRoundTrip(t *testing.T) {
@@ -312,5 +313,40 @@ func TestSpareDropsOversizedBuffers(t *testing.T) {
 	}
 	if !bytes.Equal(got[0].Entries[0].Value, big) {
 		t.Fatal("big record came back wrong")
+	}
+}
+
+// The encrypted writer used to omit the v4 flag and every entry's write
+// time, so entries replayed from an encrypted WAL decoded with
+// WriteTime 0 and retention read their age as epoch zero.
+func TestEncryptedReplayKeepsWriteTime(t *testing.T) {
+	cfg, err := encrypt.NewConfig([]byte("wal-wtime-secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, err := Open(path, false, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := int64(1700000000123456789)
+	rec := Record{Seq: 1, Entries: []core.Entry{
+		{Key: []byte("k"), Value: []byte("v"), Seq: 1, WriteTime: wt},
+	}}
+	if err := w.Append(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recs, _, err := Replay(path, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || len(recs[0].Entries) != 1 {
+		t.Fatalf("got %d records", len(recs))
+	}
+	if got := recs[0].Entries[0].WriteTime; got != wt {
+		t.Fatalf("WriteTime lost across an encrypted WAL: got %d want %d", got, wt)
 	}
 }
