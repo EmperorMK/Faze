@@ -209,49 +209,6 @@ func Restore(backupDir, dbDir string, opts Options) (*DB, error) {
 	return Open(opts)
 }
 
-// getEntryBelow resolves a key across SST levels only (no memtables).
-func (d *DB) getEntryBelow(key []byte, at uint64) (core.Entry, bool, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	var releases []*readerEntry
-	defer func() { runReleases(releases) }()
-	files := append([]string(nil), d.levels[0]...)
-	sortFilesDesc(files)
-	for _, f := range files {
-		r, release, err := d.reader(f)
-		if err != nil {
-			continue
-		}
-		releases = append(releases, release)
-		if e, ok, _ := r.Get(key, at); ok {
-			de, derr := d.derefVLog(derefCopy(e))
-			return de, true, derr // owned bytes; the borrow dies here
-		}
-	}
-	for lv := 1; lv < len(d.levels); lv++ {
-		for _, f := range d.levels[lv] {
-			r, release, err := d.reader(f)
-			if err != nil {
-				continue
-			}
-			releases = append(releases, release)
-			if e, ok, _ := r.Get(key, at); ok {
-				de, derr := d.derefVLog(derefCopy(e))
-				return de, true, derr // owned bytes; the borrow dies here
-			}
-		}
-	}
-	return core.Entry{}, false, nil
-}
-
-func sortFilesDesc(files []string) {
-	for i := 1; i < len(files); i++ {
-		for j := i; j > 0 && files[j] > files[j-1]; j-- {
-			files[j], files[j-1] = files[j-1], files[j]
-		}
-	}
-}
-
 func cloneLevels(l [][]string) [][]string {
 	out := make([][]string, len(l))
 	for i, f := range l {

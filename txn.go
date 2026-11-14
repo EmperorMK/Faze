@@ -82,27 +82,14 @@ func (t *Txn) Get(key []byte) ([]byte, error) {
 		return e.Value, nil
 	}
 	t.mu.Unlock()
-	t.db.mu.RLock()
-	var found bool
-	var e core.Entry
-	if x, ok := t.db.mem.Get(key, t.readSeq); ok {
-		e, found = x, true
-	}
-	if !found {
-		for _, m := range t.db.imms {
-			if x, ok := m.Get(key, t.readSeq); ok {
-				e, found = x, true
-				break
-			}
-		}
-	}
-	t.db.mu.RUnlock()
-	if !found {
-		var derr error
-		e, found, derr = t.db.getEntryBelow(key, t.readSeq)
-		if derr != nil {
-			return nil, derr
-		}
+	// The read routes through d.getEntry, the same walk plain Get uses:
+	// memtable and immutable hits are derefVLog'd (a vlog-bound value
+	// comes back as data, not a raw pointer), L0 files get their span
+	// and bloom prechecks, L1+ uses the sorted level views, and errors
+	// surface instead of being swallowed.
+	e, found, err := t.db.getEntry(key, t.readSeq)
+	if err != nil {
+		return nil, err
 	}
 	t.mu.Lock()
 	t.reads[string(key)] = struct{}{}
