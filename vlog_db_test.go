@@ -95,7 +95,10 @@ func TestVlogReclaimAfterOverwrite(t *testing.T) {
 	// before judging the reclaim.
 	for i := 0; i < 100; i++ {
 		st := db.Stats()
-		if st.L0Files < db.opts.L0Trigger && st.CompactPending == 0 {
+		db.mu.RLock()
+		pending := len(db.imms) // flushes are asynchronous: wait for the flusher too
+		db.mu.RUnlock()
+		if st.L0Files < db.opts.L0Trigger && st.CompactPending == 0 && pending == 0 {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)

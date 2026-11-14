@@ -63,6 +63,7 @@ func (d *DB) commit(entries []core.Entry, seq uint64) error {
 		d.memVlogRef += int64(p.Len)
 	}
 	var rotated bool
+	var backlog int
 	if d.mem.SizeBytes() >= d.opts.MemTableSize || d.memVlogRef >= d.opts.MemTableSize {
 		// Rotate under the write lock: the full memtable becomes
 		// immutable and a fresh one takes new writes. The vlog-ref
@@ -74,6 +75,7 @@ func (d *DB) commit(entries []core.Entry, seq uint64) error {
 		d.mem = memtable.New()
 		d.memVlogRef = 0
 		rotated = true
+		backlog = len(d.imms)
 	}
 	d.mu.Unlock()
 	// Publication is monotonic: with commits running concurrently a
@@ -89,8 +91,15 @@ func (d *DB) commit(entries []core.Entry, seq uint64) error {
 		}
 	}
 	if rotated {
-		// Flush outside the write lock (this stalls writes briefly).
-		d.flushOldest()
+		// Flushes run on a background goroutine; the writer stalls
+		// only when the flusher falls behind (backpressure), so Put
+		// tail latency stays free of SST write + fsync + manifest
+		// costs in the common case.
+		if backlog >= flushBacklogLimit {
+			d.flushOldest()
+		} else {
+			d.signalFlush()
+		}
 		d.maybeCompact()
 	}
 	return nil
@@ -217,6 +226,38 @@ func (d *DB) manifestVlogLive() map[string]int64 {
 		out[strconv.FormatUint(uint64(fid), 10)] = live
 	}
 	return out
+}
+
+// flushBacklogLimit is how many immutable memtables may sit unflushed
+// before a rotating writer stops and flushes synchronously instead of
+// handing the work to the background flusher.
+const flushBacklogLimit = 2
+
+// signalFlush nudges the background flusher. Non-blocking: the buffered
+// channel coalesces signals that arrive while a flush is already
+// running, and a flush drains every pending immutable memtable.
+func (d *DB) signalFlush() {
+	select {
+	case d.flushCh <- struct{}{}:
+	default:
+	}
+}
+
+// flushLoop drains rotated memtables until Close.
+func (d *DB) flushLoop() {
+	defer d.flushWG.Done()
+	for {
+		select {
+		case <-d.flushStop:
+			return
+		case <-d.flushCh:
+			d.flushOldest()
+			// A landed flush can push L0 past its trigger: the
+			// writer's nudge fired before the flush existed, so
+			// every flush rechecks compaction.
+			d.maybeCompact()
+		}
+	}
 }
 
 // maybeCompact nudges the background compaction worker.

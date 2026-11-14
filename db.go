@@ -238,6 +238,9 @@ type DB struct {
 	compactCh      chan struct{}
 	compactStop    chan struct{}
 	compactWG      sync.WaitGroup
+	flushCh        chan struct{} // signals the background flusher (buffered 1)
+	flushStop      chan struct{}
+	flushWG        sync.WaitGroup
 	closed         atomic.Bool
 }
 
@@ -274,6 +277,8 @@ func Open(opts Options) (*DB, error) {
 		conflicts:   make(map[string]uint64),
 		compactCh:   make(chan struct{}, 1),
 		compactStop: make(chan struct{}),
+		flushCh:     make(chan struct{}, 1),
+		flushStop:   make(chan struct{}),
 		sweepStop:   make(chan struct{}),
 	}
 	if streamsBeforeOpen {
@@ -391,6 +396,8 @@ func Open(opts Options) (*DB, error) {
 	go d.retentionLoop()
 	d.compactWG.Add(1)
 	go d.compactionLoop()
+	d.flushWG.Add(1)
+	go d.flushLoop()
 	return d, nil
 }
 
@@ -427,8 +434,17 @@ func (d *DB) Close() error {
 		close(d.sweepStop)
 		d.sweepWG.Wait()
 	}
+	close(d.flushStop)
+	d.flushWG.Wait()
+	// A clean close settles the flush backlog the synchronous path used
+	// to settle inside Put: drain whatever the background flusher has
+	// not reached yet (the WAL covers it either way, but reopening
+	// should not have to replay a full backlog), then run one final
+	// compaction pass synchronously so nothing lands uncompacted.
+	d.flushOldest()
 	close(d.compactStop)
 	d.compactWG.Wait()
+	d.runCompaction()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var firstErr error

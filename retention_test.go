@@ -253,17 +253,23 @@ func TestCompactionDrainsL0(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Block the background loop so the property is ours to prove.
-	d.compactMu()
+	// Flushes run on a background goroutine: wait for the flusher to
+	// drain the rotated memtables, then pin compaction so the property
+	// is ours to prove.
+	deadline := time.Now().Add(10 * time.Second)
 	for {
-		d.flushOldest()
 		d.mu.RLock()
-		l0 := len(d.levels[0])
+		pending := len(d.imms)
 		d.mu.RUnlock()
-		if l0 < d.opts.L0Trigger {
+		if pending == 0 {
 			break
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("flusher never drained: %d memtables pending", pending)
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
+	d.compactMu()
 	d.compactUn()
 	d.runCompaction()
 	st := d.Stats()
