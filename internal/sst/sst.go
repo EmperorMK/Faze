@@ -497,14 +497,18 @@ type Reader struct {
 	firstKey     []byte
 	fc           *encrypt.FileCipher // at-rest decryption; nil = plaintext file
 	cache        *blockCache         // bounded cache of crc-verified data blocks
+	shared       *Cache              // DB-wide shared block cache (replaces the private one when set)
+	fid          uint64              // file id keying this reader's blocks in the shared cache
 	closed       bool                // set by Close; the finalizer counts misses
 }
 
 // Open opens an SST file for reading. cfg decrypts an encrypted file;
 // a nil cfg on an encrypted file is refused (encrypt.ErrEncrypted).
-// cacheBytes bounds the reader's data-block cache (<=0 = default). A
-// reader serves blocks by pread through that cache instead of mapping
-// the whole file, so an open reader pins a few MB, not its file's size.
+// cacheBytes bounds the reader's data-block cache (0 = default,
+// negative = no private cache; OpenShared supplies a shared one
+// instead). A reader serves blocks by pread through that cache instead
+// of mapping the whole file, so an open reader pins a few MB, not its
+// file's size.
 func Open(path string, cfg *encrypt.Config, cacheBytes int64) (*Reader, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -657,8 +661,11 @@ func Open(path string, cfg *encrypt.Config, cacheBytes int64) (*Reader, error) {
 		pos += 12
 		metas = append(metas, indexEntry{lastKey: k, offset: int64(off), size: sz})
 	}
-	r := &Reader{f: f, cache: newBlockCache(cacheBytes), index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
+	r := &Reader{f: f, index: metas, count: count, minSeq: minSeq, maxSeq: maxSeq, ver: ver,
 		bloomOff: bloomOff, bloomLen: bloomLen, fc: fc}
+	if cacheBytes >= 0 {
+		r.cache = newBlockCache(cacheBytes)
+	}
 	// Diagnostic: a Reader finalized without Close means a leak.
 	// Tooling counts these.
 	runtime.SetFinalizer(r, func(r *Reader) {
@@ -666,6 +673,24 @@ func Open(path string, cfg *encrypt.Config, cacheBytes int64) (*Reader, error) {
 			unclosedReaders.Add(1)
 		}
 	})
+	return r, nil
+}
+
+// OpenShared opens an SST reader that serves data blocks from a
+// DB-wide shared Cache instead of a private per-reader cache. fid
+// identifies the file in that cache's keys; callers pass each file's
+// immutable id so blocks from different files never collide. A nil
+// shared cache falls back to Open's private cache.
+func OpenShared(path string, cfg *encrypt.Config, fid uint64, shared *Cache) (*Reader, error) {
+	if shared == nil {
+		return Open(path, cfg, 0)
+	}
+	r, err := Open(path, cfg, -1)
+	if err != nil {
+		return nil, err
+	}
+	r.shared = shared
+	r.fid = fid
 	return r, nil
 }
 
@@ -776,14 +801,29 @@ func (r *Reader) FindBlock(key []byte) int {
 // than the cache capacity is read fresh on every call.
 func (r *Reader) Block(i int) ([]byte, error) {
 	ie := r.index[i]
-	if b, ok := r.cache.get(ie.offset); ok {
+	if r.shared != nil {
+		if b, ok := r.shared.get(r.fid, ie.offset); ok {
+			return b, nil
+		}
+		b, err := readChecksummed(r.f, ie.offset, r.fc, encrypt.BlockData)
+		if err != nil {
+			return nil, err
+		}
+		r.shared.put(r.fid, ie.offset, b)
 		return b, nil
+	}
+	if r.cache != nil {
+		if b, ok := r.cache.get(ie.offset); ok {
+			return b, nil
+		}
 	}
 	b, err := readChecksummed(r.f, ie.offset, r.fc, encrypt.BlockData)
 	if err != nil {
 		return nil, err
 	}
-	r.cache.put(ie.offset, b)
+	if r.cache != nil {
+		r.cache.put(ie.offset, b)
+	}
 	return b, nil
 }
 

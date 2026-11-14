@@ -78,8 +78,24 @@ type Options struct {
 	// cache. Readers serve blocks by pread through this cache
 	// instead of mapping whole files, so an open reader pins a few
 	// MB of memory, not its file's size. 0 or less = default (4 MiB
-	// per reader).
+	// per reader). Readers the DB opens itself use BlockCacheBytes
+	// instead; this knob stays for code that opens readers directly.
 	ReaderCacheBytes int64
+	// BlockCacheBytes bounds the ONE DB-wide shared cache of crc-
+	// verified SST data blocks. Every reader the DB opens serves
+	// blocks from this shared pool instead of a private per-reader
+	// cache, so 100 open files share one bounded pool instead of 100
+	// x ReaderCacheBytes. 0 means the default (32 MiB); a negative
+	// value disables the shared pool (readers fall back to private
+	// per-reader caches).
+	BlockCacheBytes int64
+	// MaxOpenReaders caps how many SST readers stay cached open.
+	// Past the cap the least recently used unborrowed reader is
+	// closed; its file is reopened on demand (at the cost of
+	// re-reading its index and bloom filter). Readers mid-iteration
+	// are never evicted. 0 means the default (512); a negative value
+	// disables the cap.
+	MaxOpenReaders int
 	// Streams: Append/ReadTurns/SetHead write per-turn records the
 	// engine reclaims itself. StreamTurns caps how many turns one
 	// stream keeps (default 200) and StreamMaxAge expires turns older
@@ -136,6 +152,12 @@ func (o *Options) fill() {
 	if o.ReturnMemoryBytes == 0 {
 		o.ReturnMemoryBytes = 64 << 20
 	}
+	if o.BlockCacheBytes == 0 {
+		o.BlockCacheBytes = 32 << 20
+	}
+	if o.MaxOpenReaders == 0 {
+		o.MaxOpenReaders = 512
+	}
 	if o.ValueLogThreshold == 0 {
 		o.ValueLogThreshold = 4 << 20
 	}
@@ -165,46 +187,48 @@ func (d *DB) logf(format string, args ...any) {
 
 // DB is the engine handle.
 type DB struct {
-	opts     Options
-	mu       sync.RWMutex // guards mem, imms, levels, readers
-	mem      *memtable.Memtable
-	imms     []*memtable.Memtable // rotated, waiting to flush (newest first)
+	opts Options
+	mu   sync.RWMutex // guards mem, imms, levels, readers
+	mem  *memtable.Memtable
+	imms []*memtable.Memtable // rotated, waiting to flush (newest first)
 
-	returnMemory int64  // flush bytes between OS hand-backs; 0 = disabled
-	flushedSince int64  // bytes flushed since the last hand-back (flushMu)
-	levels   [][]string           // file names per level (levels[0] = L0)
-	readers  map[string]*readerEntry
-	enc      *encrypt.Config // at-rest encryption; nil = plaintext
-	readerMu sync.RWMutex
-	lockFile *os.File // flock on the data dir: one writer process at a time
-	manifest *manifest
-	wal      *wal.WAL
+	returnMemory int64      // flush bytes between OS hand-backs; 0 = disabled
+	flushedSince int64      // bytes flushed since the last hand-back (flushMu)
+	levels       [][]string // file names per level (levels[0] = L0)
+	readers      map[string]*readerEntry
+	blockCache   *sst.Cache      // shared data-block pool every reader serves from
+	readerClock  atomic.Int64    // LRU tick for open-reader eviction
+	enc          *encrypt.Config // at-rest encryption; nil = plaintext
+	readerMu     sync.RWMutex
+	lockFile     *os.File // flock on the data dir: one writer process at a time
+	manifest     *manifest
+	wal          *wal.WAL
 
-	seq         atomic.Uint64     // next seq to assign
-	visibleSeq  atomic.Uint64     // highest applied seq; reads see this
-	commitMu    sync.Mutex        // serializes commits and conflict checks
-	applying    atomic.Int64      // commits between sequence claim and apply completion; Recover drains these
-	compactLock sync.Mutex        // serializes compaction runs
-	fileID      atomic.Uint64     // last SST file id issued
-	conflicts       map[string]uint64 // key -> last commit seq
-	conflictMaxSeq  uint64            // highest seq claimed since the last full map drop
-	pruneMinSnap    uint64            // minActiveSeq at the last prune pass
-	pruneNextLen    int               // prune again once len(conflicts) passes this
-	snapMu      sync.Mutex
-	snaps       []uint64     // active snapshot read seqs
-	tombCount   atomic.Int64 // tombstones written minus ones compaction dropped
-	tombBytes   atomic.Int64 // their key+value bytes
-	sweepStop   chan struct{}
-	sweepWG     sync.WaitGroup
-	streamSeen  atomic.Bool // this store holds (or once held) stream records
-	vlog        *vlog.Log        // value log; nil when the threshold is negative
-	vlogLive    map[uint32]int64 // referenced vlog bytes per file id (d.mu)
-	memVlogRef  int64            // vlog bytes referenced by the live memtable (d.mu)
-	flushMu     sync.Mutex
-	compactCh   chan struct{}
-	compactStop chan struct{}
-	compactWG   sync.WaitGroup
-	closed      atomic.Bool
+	seq            atomic.Uint64     // next seq to assign
+	visibleSeq     atomic.Uint64     // highest applied seq; reads see this
+	commitMu       sync.Mutex        // serializes commits and conflict checks
+	applying       atomic.Int64      // commits between sequence claim and apply completion; Recover drains these
+	compactLock    sync.Mutex        // serializes compaction runs
+	fileID         atomic.Uint64     // last SST file id issued
+	conflicts      map[string]uint64 // key -> last commit seq
+	conflictMaxSeq uint64            // highest seq claimed since the last full map drop
+	pruneMinSnap   uint64            // minActiveSeq at the last prune pass
+	pruneNextLen   int               // prune again once len(conflicts) passes this
+	snapMu         sync.Mutex
+	snaps          []uint64     // active snapshot read seqs
+	tombCount      atomic.Int64 // tombstones written minus ones compaction dropped
+	tombBytes      atomic.Int64 // their key+value bytes
+	sweepStop      chan struct{}
+	sweepWG        sync.WaitGroup
+	streamSeen     atomic.Bool      // this store holds (or once held) stream records
+	vlog           *vlog.Log        // value log; nil when the threshold is negative
+	vlogLive       map[uint32]int64 // referenced vlog bytes per file id (d.mu)
+	memVlogRef     int64            // vlog bytes referenced by the live memtable (d.mu)
+	flushMu        sync.Mutex
+	compactCh      chan struct{}
+	compactStop    chan struct{}
+	compactWG      sync.WaitGroup
+	closed         atomic.Bool
 }
 
 // Open opens or recovers the database at opts.Dir.
@@ -234,6 +258,7 @@ func Open(opts Options) (*DB, error) {
 		manifest:    m,
 		levels:      m.Levels,
 		readers:     make(map[string]*readerEntry),
+		blockCache:  sst.NewCache(opts.BlockCacheBytes),
 		conflicts:   make(map[string]uint64),
 		compactCh:   make(chan struct{}, 1),
 		compactStop: make(chan struct{}),
@@ -810,7 +835,7 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 				return core.Entry{}, false, err
 			} else if ok {
 				de, derr := d.derefVLog(copyEntry(e))
-			return de, true, derr // owned bytes; see above
+				return de, true, derr // owned bytes; see above
 			}
 		}
 	}
@@ -825,7 +850,8 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 type readerEntry struct {
 	r         *sst.Reader
 	refs      atomic.Int64
-	retired   bool // guarded by readerMu
+	lastUse   atomic.Int64 // LRU tick of the last borrow
+	retired   bool         // guarded by readerMu
 	closeOnce sync.Once
 }
 
@@ -838,20 +864,37 @@ func (e *readerEntry) closeIfRetired() {
 // Safe for concurrent use; it does not require d.mu. The returned
 // release func MUST be called when done with the reader.
 func (d *DB) reader(name string) (*sst.Reader, func(), error) {
+	tick := d.readerClock.Add(1)
 	d.readerMu.RLock()
 	if e := d.readers[name]; e != nil {
 		e.refs.Add(1)
+		e.lastUse.Store(tick)
 		d.readerMu.RUnlock()
 		return e.r, func() { d.releaseReader(e) }, nil
 	}
 	d.readerMu.RUnlock()
-	r, err := sst.Open(filepath.Join(d.opts.Dir, name), d.enc, d.opts.ReaderCacheBytes)
+	// Block keys include the file id so blocks from different files
+	// never collide in the shared cache.
+	fid := uint64(0)
+	if base := strings.TrimSuffix(name, ".sst"); base != name {
+		if n, err := strconv.ParseUint(base, 10, 64); err == nil {
+			fid = n
+		}
+	}
+	var r *sst.Reader
+	var err error
+	if d.blockCache != nil {
+		r, err = sst.OpenShared(filepath.Join(d.opts.Dir, name), d.enc, fid, d.blockCache)
+	} else {
+		r, err = sst.Open(filepath.Join(d.opts.Dir, name), d.enc, d.opts.ReaderCacheBytes)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 	d.readerMu.Lock()
 	if old := d.readers[name]; old != nil {
 		old.refs.Add(1)
+		old.lastUse.Store(tick)
 		d.readerMu.Unlock()
 		r.Close() // lost the race; the cached reader wins
 		return old.r, func() { d.releaseReader(old) }, nil
@@ -859,6 +902,8 @@ func (d *DB) reader(name string) (*sst.Reader, func(), error) {
 	e := &readerEntry{r: r}
 	d.readers[name] = e
 	e.refs.Add(1)
+	e.lastUse.Store(tick)
+	d.evictReadersLocked()
 	d.readerMu.Unlock()
 	return e.r, func() { d.releaseReader(e) }, nil
 }
@@ -868,10 +913,45 @@ func (d *DB) reader(name string) (*sst.Reader, func(), error) {
 func (d *DB) releaseReader(e *readerEntry) {
 	d.readerMu.Lock()
 	n := e.refs.Add(-1)
-	done := n == 0 && e.retired
-	d.readerMu.Unlock()
-	if done {
+	if n == 0 && e.retired {
 		e.closeIfRetired()
+	}
+	// A Get borrows several readers at once, so the cache can sit
+	// above its cap while those borrows are out; the releases are
+	// what shrink it back.
+	d.evictReadersLocked()
+	d.readerMu.Unlock()
+}
+
+// evictReadersLocked keeps the open-reader cache within MaxOpenReaders
+// by closing the least recently used unborrowed readers. Only readers
+// with no borrow out are touched, and every evicted file reopens on
+// demand. Retired readers never appear here: compaction removes them
+// from the map as it retires them. Callers hold readerMu for writing.
+func (d *DB) evictReadersLocked() {
+	max := d.opts.MaxOpenReaders
+	if max <= 0 || len(d.readers) <= max {
+		return
+	}
+	type victim struct {
+		name string
+		e    *readerEntry
+	}
+	victims := make([]victim, 0, len(d.readers)-max)
+	for name, e := range d.readers {
+		if e.refs.Load() == 0 {
+			victims = append(victims, victim{name, e})
+		}
+	}
+	sort.Slice(victims, func(i, j int) bool {
+		return victims[i].e.lastUse.Load() < victims[j].e.lastUse.Load()
+	})
+	for _, v := range victims {
+		if len(d.readers) <= max {
+			break
+		}
+		delete(d.readers, v.name)
+		v.e.r.Close()
 	}
 }
 
