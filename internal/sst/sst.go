@@ -53,6 +53,7 @@ type Writer struct {
 	f         *os.File
 	blockSize int
 	buf       []byte
+	outBuf    []byte // reused per flushed block: crc + length header + payload
 	index     []indexEntry
 	count     uint64
 	minSeq    uint64
@@ -217,18 +218,18 @@ func (w *Writer) flushBlock(lastEntryStart int, lastKey []byte) {
 	if w.fc != nil {
 		payload = w.fc.Seal(payload, encrypt.BlockAAD(encrypt.BlockData, uint64(w.offset)))
 	}
-	out := make([]byte, 0, len(payload)+8)
-	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(payload, crcTable))
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(payload)))
-	out = append(out, payload...)
-	if _, err := w.f.Write(out); err != nil {
+	w.outBuf = w.outBuf[:0]
+	w.outBuf = binary.LittleEndian.AppendUint32(w.outBuf, crc32.Checksum(payload, crcTable))
+	w.outBuf = binary.LittleEndian.AppendUint32(w.outBuf, uint32(len(payload)))
+	w.outBuf = append(w.outBuf, payload...)
+	if _, err := w.f.Write(w.outBuf); err != nil {
 		w.err = err
 		return
 	}
 	blk := make([]byte, len(lastKey))
 	copy(blk, lastKey)
-	w.index = append(w.index, indexEntry{lastKey: blk, offset: w.offset, size: uint32(len(out))})
-	w.offset += int64(len(out))
+	w.index = append(w.index, indexEntry{lastKey: blk, offset: w.offset, size: uint32(len(w.outBuf))})
+	w.offset += int64(len(w.outBuf))
 	w.buf = w.buf[:0]
 }
 
@@ -238,17 +239,11 @@ func (w *Writer) Finish() error {
 		w.f.Close()
 		return w.err
 	}
-	// Flush any partial trailing block; the trailing entry's key is the
-	// block's last key, so track it as we go. Rebuild: we stored prevKey
-	// but need the key at block end; decode it from buf while writing.
+	// Flush any partial trailing block. The last entry added carries
+	// the block's final key, which prevKey already holds: no need to
+	// decode the buffer tail.
 	if len(w.buf) > 0 {
-		// decode last entry's key from the buffer tail
-		k, err := lastKeyInBlock(w.buf)
-		if err != nil {
-			w.f.Close()
-			return err
-		}
-		w.flushBlock(0, k)
+		w.flushBlock(0, w.prevKey)
 	}
 	// Index block: count, then keys, then offset/size pairs.
 	idx := binary.AppendUvarint(make([]byte, 0, 64*len(w.index)), uint64(len(w.index)))
@@ -376,49 +371,6 @@ func buildBloom(hashes []uint64) []byte {
 
 func bytesEqual(a, b []byte) bool {
 	return bytes.Equal(a, b)
-}
-
-// lastKeyInBlock decodes the final entry's key from a data block buffer.
-func lastKeyInBlock(b []byte) ([]byte, error) {
-	var k []byte
-	var seq uint64
-	var vlen uint64
-	pos := 0
-	for pos < len(b) {
-		kl, n := binary.Uvarint(b[pos:])
-		if n <= 0 {
-			return nil, fmt.Errorf("sst: bad block: %w", core.ErrCorrupt)
-		}
-		pos += n + int(kl)
-		pos++ // kind
-		seq, n = binary.Uvarint(b[pos:])
-		pos += n
-		pos += 8 // v4 write time
-		vlen, n = binary.Uvarint(b[pos:])
-		pos += n + int(vlen)
-		if pos > len(b) {
-			return nil, errors.New("sst: bad block tail")
-		}
-	}
-	// re-decode last key
-	pos = 0
-	for {
-		kl, n := binary.Uvarint(b[pos:])
-		kstart := pos + n
-		next := kstart + int(kl) + 1
-		_, n2 := binary.Uvarint(b[next:])
-		next += n2
-		next += 8 // v4 write time
-		vl, n3 := binary.Uvarint(b[next:])
-		next += n3 + int(vl)
-		if next >= len(b) {
-			return append([]byte(nil), b[kstart:kstart+int(kl)]...), nil
-		}
-		_ = k
-		_ = seq
-		_ = vlen
-		pos = next
-	}
 }
 
 // Reader reads one SST file. Index is memory-resident; blocks are read
