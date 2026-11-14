@@ -10,6 +10,7 @@
 package sst
 
 import (
+	"bytes"
 	"runtime"
 	"sync/atomic"
 
@@ -374,15 +375,7 @@ func buildBloom(hashes []uint64) []byte {
 }
 
 func bytesEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return bytes.Equal(a, b)
 }
 
 // lastKeyInBlock decodes the final entry's key from a data block buffer.
@@ -865,19 +858,36 @@ func decodeGet(b []byte, key []byte, at uint64, hasTime bool) (core.Entry, bool)
 	found := false
 	pos := 0
 	for pos < len(b) {
+		// Decode just the key length and compare the raw key bytes in
+		// place first. A non-matching entry skips the rest of its
+		// header and value without touching the scratch buffers; only
+		// an actual key match pays for a full decode-and-copy.
+		kl, n := binary.Uvarint(b[pos:])
+		if n <= 0 {
+			return core.Entry{}, false
+		}
+		keyStart := pos + n
+		if kl > uint64(len(b)-keyStart) {
+			return core.Entry{}, false
+		}
+		c := bytes.Compare(b[keyStart:keyStart+int(kl)], key)
+		if c < 0 {
+			next := skipEntry(b, keyStart+int(kl), hasTime)
+			if next <= 0 {
+				return core.Entry{}, false
+			}
+			pos = next
+			continue
+		}
+		if c > 0 {
+			break
+		}
 		e, n := decodeEntryInto(b[pos:], sc.key, sc.val, hasTime)
 		if n <= 0 {
 			return core.Entry{}, false
 		}
 		sc.key, sc.val = e.Key, e.Value
 		pos += n
-		c := e.CompareKey(key)
-		if c < 0 {
-			continue
-		}
-		if c > 0 {
-			break
-		}
 		if e.Seq <= at && (!found || e.Seq > best.Seq) {
 			// Winner: copy out of the scratch buffers.
 			best.Key = append([]byte(nil), e.Key...)
@@ -887,6 +897,37 @@ func decodeGet(b []byte, key []byte, at uint64, hasTime bool) (core.Entry, bool)
 		}
 	}
 	return best, found
+}
+
+// skipEntry advances pos past kind+seq+optional write time+value length
+// and value, starting just after an entry's key bytes. It walks the
+// same fields decodeEntryInto does, without decoding them. Returns the
+// next entry's offset, or 0 on a malformed or truncated entry.
+func skipEntry(b []byte, pos int, hasTime bool) int {
+	if pos >= len(b) {
+		return 0
+	}
+	pos++ // kind
+	_, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return 0
+	}
+	pos += n
+	if hasTime {
+		if pos+8 > len(b) {
+			return 0
+		}
+		pos += 8
+	}
+	vl, n := binary.Uvarint(b[pos:])
+	if n <= 0 {
+		return 0
+	}
+	pos += n
+	if vl > uint64(len(b)-pos) {
+		return 0
+	}
+	return pos + int(vl)
 }
 
 // decodeEntryInto decodes one entry into reusable key/value buffers

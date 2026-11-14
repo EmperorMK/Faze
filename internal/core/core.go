@@ -2,6 +2,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 )
@@ -82,18 +83,10 @@ func Compare(a, b Entry) int {
 	return 0
 }
 
-// CompareKey compares only the user key (bytes.Compare).
+// CompareKey compares only the user key (bytes.Compare, which is
+// SIMD-backed on amd64/arm64 and beats a byte loop for real keys).
 func (e Entry) CompareKey(other []byte) int {
-	n := min(len(e.Key), len(other))
-	for i := 0; i < n; i++ {
-		if e.Key[i] != other[i] {
-			if e.Key[i] < other[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	return len(e.Key) - len(other)
+	return bytes.Compare(e.Key, other)
 }
 
 // Iterator walks entries in Compare order (key asc, seq desc).
