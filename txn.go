@@ -220,6 +220,9 @@ func (t *Txn) Commit() error {
 	for _, e := range entries {
 		t.db.conflicts[string(e.Key)] = seq
 	}
+	if seq > t.db.conflictMaxSeq {
+		t.db.conflictMaxSeq = seq
+	}
 	t.db.pruneConflicts()
 	t.db.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	t.db.commitMu.Unlock()
@@ -259,13 +262,40 @@ func (t *Txn) Rollback() {
 // future transaction reads at seq >= the oldest active snapshot, so a
 // key last written at or before that seq can never conflict.
 func (d *DB) pruneConflicts() {
+	n := len(d.conflicts)
+	if n == 0 {
+		return
+	}
 	minSnap := d.minActiveSeq()
 	if minSnap == 0 {
+		return
+	}
+	// Generational drop: every claim in the map was made at or before
+	// conflictMaxSeq, so once minSnap passes it no active or future
+	// reader can conflict on any of them. One allocation replaces the
+	// whole scan, and the fresh map releases the old buckets (Go maps
+	// never shrink on their own).
+	if minSnap >= d.conflictMaxSeq {
+		d.conflicts = make(map[string]uint64)
+		d.pruneMinSnap = minSnap
+		d.pruneNextLen = 64
+		return
+	}
+	// Otherwise prune only when something changed worth acting on:
+	// minSnap advanced past the last pass, or the map has grown a
+	// quarter past the last pass's size. A snapshot pinning minSnap
+	// steady no longer turns every write into an O(n) scan.
+	if minSnap <= d.pruneMinSnap && n < d.pruneNextLen {
 		return
 	}
 	for k, s := range d.conflicts {
 		if s <= minSnap {
 			delete(d.conflicts, k)
 		}
+	}
+	d.pruneMinSnap = minSnap
+	d.pruneNextLen = n/4 + 64
+	if len(d.conflicts) == 0 {
+		d.conflicts = make(map[string]uint64, 64)
 	}
 }

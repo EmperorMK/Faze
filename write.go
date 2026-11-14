@@ -186,6 +186,10 @@ func (d *DB) writeSST(name string, m *memtable.Memtable) error {
 	for it.Next() { // Next()-first contract: the first call yields entry 1
 		e := it.Entry()
 		if prev != nil && bytes.Equal(e.Key, prev) {
+			// The skipped version still holds a value-log
+			// reference; drop it or vlogLive pins the dead blob
+			// (and its file) forever.
+			d.dropVLogRefEntry(e)
 			continue
 		}
 		prev = append(prev[:0], e.Key...)

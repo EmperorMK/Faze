@@ -186,7 +186,10 @@ type DB struct {
 	applying    atomic.Int64      // commits between sequence claim and apply completion; Recover drains these
 	compactLock sync.Mutex        // serializes compaction runs
 	fileID      atomic.Uint64     // last SST file id issued
-	conflicts   map[string]uint64 // key -> last commit seq
+	conflicts       map[string]uint64 // key -> last commit seq
+	conflictMaxSeq  uint64            // highest seq claimed since the last full map drop
+	pruneMinSnap    uint64            // minActiveSeq at the last prune pass
+	pruneNextLen    int               // prune again once len(conflicts) passes this
 	snapMu      sync.Mutex
 	snaps       []uint64     // active snapshot read seqs
 	tombCount   atomic.Int64 // tombstones written minus ones compaction dropped
@@ -593,6 +596,9 @@ func (d *DB) Put(key, value []byte) error {
 	}
 	seq := d.seq.Add(1)
 	d.conflicts[string(key)] = seq
+	if seq > d.conflictMaxSeq {
+		d.conflictMaxSeq = seq
+	}
 	d.pruneConflicts()
 	d.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	d.commitMu.Unlock()

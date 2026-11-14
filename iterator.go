@@ -37,6 +37,7 @@ type Iterator struct {
 	pend    *core.Entry         // eligible storage entry not yet yielded
 
 	pinSeq uint64 // read point registered in db.snaps; released on Close
+	pinned bool   // true whenever pinSeq was registered, even at seq 0
 
 	// releases frees the SST reader borrows this iterator holds; run
 	// once, at Close.
@@ -109,6 +110,7 @@ func (d *DB) NewIterator(start, end []byte) *Iterator {
 		d.snaps = append(d.snaps, at)
 		d.snapMu.Unlock()
 		it.pinSeq = at
+		it.pinned = true
 	}
 	return it
 }
@@ -123,6 +125,7 @@ func (t *Txn) Iterator(start, end []byte) *Iterator {
 		t.db.snaps = append(t.db.snaps, t.readSeq)
 		t.db.snapMu.Unlock()
 		it.pinSeq = t.readSeq
+		it.pinned = true
 	}
 	t.mu.Lock()
 	for k, e := range t.writes {
@@ -243,7 +246,7 @@ func (it *Iterator) Close() {
 		f()
 	}
 	it.releases = nil
-	if it.pinSeq != 0 && it.db != nil {
+	if it.pinned && it.db != nil {
 		seq := it.pinSeq
 		it.pinSeq = 0
 		it.db.snapMu.Lock()

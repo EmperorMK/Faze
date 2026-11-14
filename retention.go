@@ -150,6 +150,7 @@ func (d *DB) DeleteRange(start, end []byte) (int, error) {
 	d.snapMu.Lock()
 	d.snaps = append(d.snaps, it.at)
 	d.snapMu.Unlock()
+	it.pinned = true // Close must remove it.at from d.snaps even at seq 0
 	defer it.Close()
 	n := 0
 	var chunk [][]byte
