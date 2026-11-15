@@ -124,6 +124,34 @@ Reading it honestly:
 - the full-scan number favors engines that walk a cursor in place: bbolt's 8.4ms and pebble's 85ms build nothing, while faze's Scan materializes the range as a slice, so part of its 144ms is allocation.
 - async writes run ~37x faster than bbolt's and within 20% of pebble's. Two things bought that: the WAL coalesces async flushes (it wakes its writer on buffer size, not on every append) and the single-key put path skips transaction bookkeeping while keeping conflict detection. The WAL's bare-fsync floor was measured directly (`write` + `fdatasync` with nothing else running) so the numbers separate machine cost from engine cost.
 
+### Audit-round micro-benchmarks (Nov 2026)
+
+A same-day old-vs-new bench round after a targeted perf audit. Bench numbers move
+several-fold with machine state (GC pressure), so every number here is back-to-back on the
+same build pair; the deep-store benches walk a store whose reads land several levels down
+(-benchtime=50000x -count=3, dataset rebuilt per count).
+
+| bench | before | after |
+|---|---|---|
+| get, miss | 594/585/617 ns, 32 B, 1 alloc | 588/419/458 ns, 0 B, 0 allocs |
+| get, hit | 2933/4337/2992 ns, 177 B, 6 allocs | 2894/2946/2541 ns, 145 B, 4 allocs |
+| txn get, miss | 1910/1612/1876 ns, 33 B, 3 allocs | 524/709/718 ns, 9 B, 1 alloc |
+| decodeGet hit (in-place key skip) | 2630/2660/2765 ns | 1614/1771/1958 ns |
+| narrow scan | 24175/22621/24393 ns | 24963/21906/22178 ns |
+
+| bench | before | after |
+|---|---|---|
+| writer add, single-version | 1051/977 ns, 183 B/op | 806/824 ns, 80 B/op |
+| PutRotating, 2 MiB values | 84.2/88.1/85.6 us | 79.4/83.8/79.3 us |
+| server SCAN page 100, 10k keys | 2.25-2.29 MB, 30.6-31.9k allocs | 69-103 KB, 2.1-3.2k allocs |
+| server DBSIZE, 10k keys | 2.24-2.28 MB, 30.4-31.7k allocs | 1.01-1.05 MB, 21.7-22.8k allocs |
+| server KEYS, 10k keys | 3.23-3.27 MB, 50.5-51.7k allocs | 2.00-2.03 MB, 41.7-42.8k allocs |
+
+Streaming query.Plan.Run over the iterator was also tried here and rejected: slower
+(1.03-1.06 -> 1.17-1.50 ms/op), more allocations, and it stalled past 60 s on a 30k-row
+scan while the materializing build finished 30 reps in seconds. The materializing path
+stays.
+
 ### Memory footprint
 
 The session growth recipe (`FAZE_GROWTH_BENCH=1 go test -run TestSessionGrowth`)
