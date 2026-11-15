@@ -204,13 +204,15 @@ func (t *Txn) Commit() error {
 	// writer validating against the same keys must see this commit.
 	// The claim is dropped below if the write itself fails, so a
 	// failed commit never wedges the key.
+	// Prune before claiming (see DB.Put): the generational drop keys
+	// off conflictMaxSeq, which this commit is about to raise to seq.
+	t.db.pruneConflicts()
 	for _, e := range entries {
 		t.db.conflicts[string(e.Key)] = seq
 	}
 	if seq > t.db.conflictMaxSeq {
 		t.db.conflictMaxSeq = seq
 	}
-	t.db.pruneConflicts()
 	t.db.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	t.db.commitMu.Unlock()
 
@@ -257,6 +259,9 @@ func (d *DB) pruneConflicts() {
 	if minSnap == 0 {
 		return
 	}
+	if n > d.conflictPeak {
+		d.conflictPeak = n
+	}
 	// Generational drop: every claim in the map was made at or before
 	// conflictMaxSeq, so once minSnap passes it no active or future
 	// reader can conflict on any of them. One allocation replaces the
@@ -264,6 +269,7 @@ func (d *DB) pruneConflicts() {
 	// never shrink on their own).
 	if minSnap >= d.conflictMaxSeq {
 		d.conflicts = make(map[string]uint64)
+		d.conflictPeak = 0
 		d.pruneMinSnap = minSnap
 		d.pruneNextLen = 64
 		return
@@ -280,9 +286,18 @@ func (d *DB) pruneConflicts() {
 			delete(d.conflicts, k)
 		}
 	}
-	d.pruneMinSnap = minSnap
-	d.pruneNextLen = n/4 + 64
-	if len(d.conflicts) == 0 {
-		d.conflicts = make(map[string]uint64, 64)
+	// Go maps never shrink buckets on delete; once the live set falls
+	// to a quarter of the peak, rebuild so the buckets don't park at
+	// the high-water mark.
+	rem := len(d.conflicts)
+	if rem == 0 || (d.conflictPeak > 256 && rem <= d.conflictPeak/4) {
+		fresh := make(map[string]uint64, rem)
+		for k, s := range d.conflicts {
+			fresh[k] = s
+		}
+		d.conflicts = fresh
+		d.conflictPeak = rem
 	}
+	d.pruneMinSnap = minSnap
+	d.pruneNextLen = len(d.conflicts)/4 + 64
 }

@@ -224,6 +224,7 @@ type DB struct {
 	conflictMaxSeq uint64            // highest seq claimed since the last full map drop
 	pruneMinSnap   uint64            // minActiveSeq at the last prune pass
 	pruneNextLen   int               // prune again once len(conflicts) passes this
+	conflictPeak   int               // live-set peak since the last map rebuild
 	snapMu         sync.Mutex
 	snaps          []uint64     // active snapshot read seqs
 	tombCount      atomic.Int64 // tombstones written minus ones compaction dropped
@@ -649,12 +650,16 @@ func (d *DB) Put(key, value []byte) error {
 		d.commitMu.Unlock()
 		return ErrConflict
 	}
+	// Prune before claiming: the generational drop keys off
+	// conflictMaxSeq, and bumping it to this commit's seq first made
+	// that check unreachable (minSnap can never pass a seq claimed
+	// this instant). Pruning here still sees only older claims.
+	d.pruneConflicts()
 	seq := d.seq.Add(1)
 	d.conflicts[string(key)] = seq
 	if seq > d.conflictMaxSeq {
 		d.conflictMaxSeq = seq
 	}
-	d.pruneConflicts()
 	d.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	d.commitMu.Unlock()
 	e := core.Entry{Key: append([]byte(nil), key...), Seq: seq}
