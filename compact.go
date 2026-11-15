@@ -227,7 +227,7 @@ func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, 
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		it := r.Iter()
+		it := r.IterUncached() // one-key probe: keep the cache cold
 		if it.Next() {
 			k := it.Entry().Key
 			if lo == nil || (core.Entry{Key: k}).CompareKey(lo) < 0 {
@@ -249,7 +249,7 @@ func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, 
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		first := r.Iter()
+		first := r.IterUncached() // one-key probe: keep the cache cold
 		overlap := false
 		if first.Next() {
 			k := first.Entry().Key
@@ -278,7 +278,7 @@ func (d *DB) pickOverlapping(next, srcFiles []string) ([]*sst.Reader, []string, 
 func (d *DB) mergeInto(target int, readers []*sst.Reader, minSnap uint64, bottom bool) ([]string, error) {
 	srcs := make([]*src, 0, len(readers))
 	for i, r := range readers {
-		srcs = append(srcs, &src{it: r.Iter(), rank: i})
+		srcs = append(srcs, &src{it: r.IterUncached(), rank: i})
 	}
 	m := newMergeIter(srcs)
 	defer m.Close()

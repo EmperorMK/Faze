@@ -726,6 +726,38 @@ func readChecksummed(f *os.File, off int64, fc *encrypt.FileCipher, kind byte) (
 	return payload, nil
 }
 
+// readChecksummedInto is readChecksummed with a caller-provided buffer:
+// the payload is read into dst (grown as needed) instead of a fresh
+// allocation. Streaming callers use it so a whole-file pass allocates
+// the block storage once instead of per block. A decrypted block is
+// still decoded into fresh memory; the plaintext must not alias the
+// encrypted payload.
+func readChecksummedInto(f *os.File, off int64, fc *encrypt.FileCipher, kind byte, dst []byte) ([]byte, error) {
+	var hdr [8]byte
+	if _, err := f.ReadAt(hdr[:], off); err != nil {
+		return nil, err
+	}
+	length := binary.LittleEndian.Uint32(hdr[4:8])
+	if cap(dst) < int(length) {
+		dst = make([]byte, length)
+	}
+	payload := dst[:length]
+	if _, err := f.ReadAt(payload, off+8); err != nil {
+		return nil, err
+	}
+	if got := crc32.Checksum(payload, crcTable); got != binary.LittleEndian.Uint32(hdr[0:4]) {
+		return nil, fmt.Errorf("sst: checksum mismatch: %w", core.ErrCorrupt)
+	}
+	if fc != nil {
+		plain, err := fc.Open(payload, encrypt.BlockAAD(kind, uint64(off)))
+		if err != nil {
+			return nil, fmt.Errorf("sst: block decrypt: %w", err)
+		}
+		return plain, nil
+	}
+	return payload, nil
+}
+
 // Close closes the file and drops the block cache.
 func (r *Reader) Close() error {
 	r.mu.Lock()
@@ -975,6 +1007,32 @@ func decodeEntry(b []byte, hasTime bool) (core.Entry, int) {
 // Iter returns an iterator over the whole file (all versions).
 func (r *Reader) Iter() *BlockIter {
 	return &BlockIter{r: r, blockIdx: 0}
+}
+
+// IterUncached returns a streaming iterator that never inserts blocks
+// into the shared or private cache. A block the read path already
+// cached is still used (a free hit, and the cached bytes are
+// immutable); a miss reads into the iterator's own double buffer
+// instead of caching. Built for whole-file streaming (compaction,
+// verify), where cold blocks would otherwise evict hot ones from a
+// cache sized for a working set. Entries stay valid until the
+// iterator loads the block after next: mergeIter's copy-on-Next
+// contract keeps that safe, anything retained longer must copy.
+func (r *Reader) IterUncached() *BlockIter {
+	return &BlockIter{r: r, blockIdx: 0, uncached: true}
+}
+
+// cachedBlock returns block i's payload only when it is already in the
+// shared or private cache. It never reads or inserts.
+func (r *Reader) cachedBlock(i int) ([]byte, bool) {
+	ie := r.index[i]
+	if r.shared != nil {
+		return r.shared.get(r.fid, ie.offset)
+	}
+	if r.cache != nil {
+		return r.cache.get(ie.offset)
+	}
+	return nil, false
 }
 
 // SeekGE returns an iterator positioned BEFORE the first entry with

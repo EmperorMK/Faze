@@ -18,7 +18,10 @@ func VerifyFile(path string, cfg *encrypt.Config) error {
 	defer r.Close()
 	n := len(r.index)
 	for i := 0; i < n; i++ {
-		if _, err := r.Block(i); err != nil {
+		// Read through, never cache: verifying a whole file must not
+		// evict a live reader's working set.
+		ie := r.index[i]
+		if _, err := readChecksummed(r.f, ie.offset, r.fc, encrypt.BlockData); err != nil {
 			return fmt.Errorf("sst: %s block %d/%d: %w", path, i, n, err)
 		}
 	}
