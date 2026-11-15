@@ -512,11 +512,13 @@ func (s *server) info(w *bufio.Writer) bool {
 // keyCount counts live keys without reading values; the walk is still
 // O(keyspace) per call, noted in the README.
 func (s *server) keyCount() (int64, error) {
-	keys, err := s.db.Keys(nil, nil)
-	if err != nil {
-		return 0, err
+	it := s.db.NewKeyIterator(nil, nil)
+	defer it.Close()
+	var n int64
+	for it.Next() {
+		n++
 	}
-	return int64(len(keys)), nil
+	return n, it.Err()
 }
 
 func (s *server) keyExists(key []byte) (bool, error) {
@@ -550,16 +552,17 @@ func (s *server) deleteKeys(keys [][]byte) (int64, error) {
 
 // keysReply answers KEYS: every live key matching the glob pattern.
 func (s *server) keysReply(w *bufio.Writer, pattern string) bool {
-	all, err := s.db.Keys(nil, nil)
-	if err != nil {
-		return engineErr(w, err)
-	}
+	it := s.db.NewKeyIterator(nil, nil)
+	defer it.Close()
 	var keys []string
-	for _, raw := range all {
-		k := string(raw)
+	for it.Next() {
+		k := string(it.Entry().Key)
 		if pattern == "*" || globMatch(pattern, k) {
 			keys = append(keys, k)
 		}
+	}
+	if err := it.Err(); err != nil {
+		return engineErr(w, err)
 	}
 	if err := resp.WriteArrayHeader(w, len(keys)); err != nil {
 		return ioErr(w, err)
@@ -573,34 +576,39 @@ func (s *server) keysReply(w *bufio.Writer, pattern string) bool {
 // scanReply answers SCAN with [nextCursor, [keys...]]. The cursor is
 // a numeric offset into the sorted keyspace (redis clients pass cursors
 // back verbatim and many parse them as integers, so it stays a number):
-// each call re-derives the full sorted keyspace and resumes at the
-// offset, so SCAN is O(keyspace) per call, not O(page). Like redis's
+// each call walks the keyspace with a key-only iterator from the offset,
+// so SCAN memory is O(page), not O(keyspace); the walk itself is still
+// O(keyspace) I/O. Like redis's
 // own cursor, the offset is approximate under concurrent writes: keys
 // inserted before the offset may be skipped, and the guarantee is only
 // that a full pass over a stable keyspace sees every key exactly once.
 // Documented in the README.
 func (s *server) scanReply(w *bufio.Writer, cursor, pattern string, count int) bool {
-	all, err := s.db.Keys(nil, nil)
-	if err != nil {
-		return engineErr(w, err)
-	}
+	it := s.db.NewKeyIterator(nil, nil)
+	defer it.Close()
 	idx, _ := strconv.Atoi(cursor) // parseScanArgs validated it as an integer
 	var page []string
-	for idx < len(all) {
-		key := string(all[idx])
+	pos := 0 // keyspace position of the key under consideration
+	next := "0"
+	for it.Next() {
+		if pos < idx {
+			pos++
+			continue
+		}
+		key := string(it.Entry().Key)
 		if pattern != "*" && pattern != "" && !globMatch(pattern, key) {
-			idx++
+			pos++
 			continue
 		}
 		if len(page) >= count {
+			next = strconv.Itoa(pos) // the unconsumed key this page would have taken
 			break
 		}
 		page = append(page, key)
-		idx++
+		pos++
 	}
-	next := "0"
-	if idx < len(all) {
-		next = strconv.Itoa(idx)
+	if err := it.Err(); err != nil {
+		return engineErr(w, err)
 	}
 	if err := resp.WriteArrayHeader(w, 2); err != nil {
 		return ioErr(w, err)
