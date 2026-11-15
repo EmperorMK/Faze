@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (2026-11-15)
+## 1.2.0 (2026-11-15)
 - Added `DB.Has(key)` for existence checks: it walks mem/immutable/L0/deeper levels and stops at the winning entry's header, with no value copy and no value-log deref (a vlog pointer proves existence). faze-server's EXISTS/SETNX/DEL path (`keyExists`) now uses it instead of `Get`. Benched on 100k keys: Has ~2.9-3.0 us/op, 21-22 B/op, 2 allocs/op vs Get 3.0-3.5 us/op, 28 B/op, 2 allocs/op.
 
 - wal: default pending-buffer cap 32 -> 4 MiB (SetFlushThreshold still lifts it to twice its threshold); buffers parked for reuse are capped (256 KiB, or twice the flush threshold in buffered mode) so RAM snaps back after a burst instead of holding an oversized scratch until close; the per-cycle group-commit slice is reused; ReplayEach streams the log record by record during Open and Recover so a large WAL never materializes in RAM (Replay stays as the materializing wrapper for tests and Verify)
