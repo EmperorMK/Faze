@@ -2,6 +2,8 @@
 
 ## Unreleased (2026-11-15)
 
+- wal: default pending-buffer cap 32 -> 4 MiB (SetFlushThreshold still lifts it to twice its threshold); buffers parked for reuse are capped (256 KiB, or twice the flush threshold in buffered mode) so RAM snaps back after a burst instead of holding an oversized scratch until close; the per-cycle group-commit slice is reused; ReplayEach streams the log record by record during Open and Recover so a large WAL never materializes in RAM (Replay stays as the materializing wrapper for tests and Verify)
+
 - reads: block decode borrows the block's bytes instead of copying every entry (audit item 3); get copies only the winning value (key is discarded by every caller); keys-only walks never materialize values; scan rows pack key and value into one allocation; first-key spans decode once and race-free; txn scan merges two sorted streams instead of parking rows in a map
 
 Perf/memory audit round: 14 items from a targeted audit, implemented one at a time with a

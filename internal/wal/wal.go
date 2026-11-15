@@ -86,6 +86,7 @@ type WAL struct {
 	enc     *encrypt.FileCipher // at-rest encryption; nil = plaintext file
 	hdr     []byte              // this file's encrypted header (rewritten after truncate)
 	encbuf  []byte              // scratch: plaintext record payload before sealing
+	group   []chan error        // leader's scratch: the batch's waiters; touched only under leadMu
 }
 
 // fileHandle is the slice of *os.File the log touches; tests wrap it to
@@ -178,7 +179,7 @@ func Open(path string, sync bool, cfg *encrypt.Config) (*WAL, error) {
 		size = int64(len(hdr))
 	}
 	w := &WAL{f: f, path: path, size: size, sync: sync, enc: enc, hdr: hdr}
-	w.maxBuf = 32 << 20 // pending unwritten bytes cap: bounded memory under write pressure
+	w.maxBuf = 4 << 20 // pending unwritten bytes cap: bounded memory under write pressure (SetFlushThreshold raises it to twice its threshold)
 	if !sync {
 		// Async mode coalesces flushes: the worker is woken by buffer
 		// size, not per append, and the syncLoop's 50ms tick covers the
@@ -241,6 +242,21 @@ func (w *WAL) cycle() error {
 	return w.doCycle(false)
 }
 
+// walRetainCap bounds the buffers a finished cycle parks for reuse:
+// after a burst, RAM snaps back to this instead of holding an
+// oversized scratch until the log closes. Async mode coalesces into
+// flushAt-sized buffers, so its cap rides at twice the threshold.
+// Caller holds w.mu (it reads flushAt).
+func (w *WAL) walRetainCap() int {
+	rc := 256 << 10
+	if w.flushAt > 0 {
+		if c := int(w.flushAt) * 2; c > rc {
+			rc = c
+		}
+	}
+	return rc
+}
+
 // doCycle drains every queued durability request, swaps out the pending
 // buffer, writes it, and (when any request asked for durability) one
 // fdatasync for the whole group. It runs with leadMu already held, so
@@ -254,7 +270,7 @@ func (w *WAL) cycle() error {
 // truncated back and the next append re-attempts it. Any other write or
 // sync error stays sticky (see werr) and fail-stops appends.
 func (w *WAL) doCycle(force bool) error {
-	group := make([]chan error, 0, 8)
+	group := w.group[:0]
 	w.mu.Lock()
 	for {
 		select {
@@ -269,9 +285,10 @@ func (w *WAL) doCycle(force bool) error {
 drained:
 	pend := w.buf
 	w.buf = w.spare[:0]
-	if len(pend) > w.maxBuf {
-		// A record batch this large grew buf past the cap; keep the
-		// capacity only while it is in flight, then release it
+	if len(pend) > w.maxBuf || cap(pend) > w.walRetainCap() {
+		// A record batch this large grew buf past the cap, or its
+		// buffer is bigger than the swap ever needs to hold; keep
+		// the capacity only while it is in flight, then release it
 		// instead of parking it in the swap forever.
 		w.spare = nil
 	} else {
@@ -308,7 +325,7 @@ drained:
 	drained2:
 		pend2 := w.buf
 		w.buf = w.spare[:0]
-		if len(pend2) > w.maxBuf {
+		if len(pend2) > w.maxBuf || cap(pend2) > w.walRetainCap() {
 			w.spare = nil
 		} else {
 			w.spare = pend2
@@ -338,6 +355,7 @@ drained:
 	for _, r := range group {
 		r <- werr
 	}
+	w.group = group
 	return werr
 }
 
@@ -587,7 +605,7 @@ func (w *WAL) appendEncryptedLocked(rec Record) error {
 	binary.LittleEndian.PutUint32(w.buf[start:start+4], crc32.Checksum(blob, crcTable))
 	binary.LittleEndian.PutUint32(w.buf[start+4:start+8], uint32(len(blob)))
 	w.size += int64(len(w.buf) - start)
-	if len(w.encbuf) > w.maxBuf {
+	if cap(w.encbuf) > w.walRetainCap() {
 		w.encbuf = nil // the oversized scratch is not worth keeping
 	}
 	return nil
@@ -678,13 +696,25 @@ func (w *WAL) Close() error {
 // encrypted WAL; a nil cfg on an encrypted file is refused. Wrong-key
 // and no-key failures are reported as errors; a corrupt or torn record
 // inside an otherwise readable file follows the truncation policy below.
-func Replay(path string, cfg *encrypt.Config) (recs []Record, goodSize int64, err error) {
+// ReplayEach streams the log's records to fn one at a time, reusing a
+// single payload buffer across records, so recovery never materializes
+// the whole log in RAM. It returns goodSize, the byte count covered by
+// the records it delivered: Open truncates the file back to this size,
+// discarding any torn or corrupt tail. Corruption policy: stop replay
+// at the first record that fails to decode and treat everything from
+// here on as the corrupt tail; losing the tail beats refusing to open.
+// A torn tail (short header, short payload, bad CRC, implausible
+// length) stops the same way. An authenticated failure before any
+// record decoded means the key is wrong (or the file mangled at its
+// head): surface it instead of silently truncating. An fn error stops
+// replay and is returned.
+func ReplayEach(path string, cfg *encrypt.Config, fn func(Record) error) (goodSize int64, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, 0, nil
+			return 0, nil
 		}
-		return nil, 0, err
+		return 0, err
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 1<<16)
@@ -694,72 +724,93 @@ func Replay(path string, cfg *encrypt.Config) (recs []Record, goodSize int64, er
 		prefix := make([]byte, 16)
 		if _, rerr := f.ReadAt(prefix, 0); rerr == nil && encrypt.IsEncrypted(prefix) {
 			if cfg == nil {
-				return nil, 0, fmt.Errorf("wal %s: %w", path, encrypt.ErrEncrypted)
+				return 0, fmt.Errorf("wal %s: %w", path, encrypt.ErrEncrypted)
 			}
 			hl, herr := encrypt.HeaderLen(prefix)
 			if herr != nil {
-				return nil, 0, herr
+				return 0, herr
 			}
 			hdr := make([]byte, hl)
 			if _, rerr := f.ReadAt(hdr, 0); rerr != nil {
-				return nil, 0, rerr
+				return 0, rerr
 			}
 			if fc, err = cfg.OpenFile(hdr, encrypt.ScopeWAL); err != nil {
-				return nil, 0, fmt.Errorf("wal %s: %w", path, err)
+				return 0, fmt.Errorf("wal %s: %w", path, err)
 			}
 			off = int64(hl)
 			goodSize = off
 			if _, derr := r.Discard(int(off)); derr != nil {
-				return nil, 0, derr
+				return 0, derr
 			}
 		}
 	}
+	var buf []byte // the record payload buffer, reused across records
+	decoded := 0
 	for {
 		var hdr [headerSize]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return recs, goodSize, nil // clean end or torn header: stop
+				return goodSize, nil // clean end or torn header: stop
 			}
-			return recs, goodSize, err
+			return goodSize, err
 		}
 		want := binary.LittleEndian.Uint32(hdr[0:4])
 		length := binary.LittleEndian.Uint32(hdr[4:8])
 		if length == 0 || length > 1<<30 {
-			return recs, goodSize, nil // implausible length: torn tail
+			return goodSize, nil // implausible length: torn tail
 		}
-		payload := make([]byte, length)
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return recs, goodSize, nil // torn tail
+		if cap(buf) < int(length) {
+			buf = make([]byte, length)
+		} else {
+			buf = buf[:length]
 		}
-		if got := crc32.Checksum(payload, crcTable); got != want {
-			return recs, goodSize, nil // corrupt tail
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return goodSize, nil // torn tail
 		}
+		if got := crc32.Checksum(buf, crcTable); got != want {
+			return goodSize, nil // corrupt tail
+		}
+		data := buf
 		if fc != nil {
-			plain, derr := fc.Open(payload, encrypt.RecordAAD(uint64(off)))
+			plain, derr := fc.Open(buf, encrypt.RecordAAD(uint64(off)))
 			if derr != nil {
 				// An authenticated-failure before any record decoded
 				// means the key is wrong (or the file mangled at its
 				// head): surface it instead of silently truncating.
-				if len(recs) == 0 {
-					return recs, goodSize, fmt.Errorf("wal %s: first record: %w", path, derr)
+				if decoded == 0 {
+					return goodSize, fmt.Errorf("wal %s: first record: %w", path, derr)
 				}
-				return recs, goodSize, nil // corrupt tail
+				return goodSize, nil // corrupt tail
 			}
-			payload = plain
+			data = plain
 		}
-		rec, err := decodeRecord(payload)
+		rec, err := decodeRecord(data)
 		if err != nil {
-			// Corruption policy: stop replay at the first record that
-			// fails to decode and treat everything from here on as the
-			// corrupt tail (Open truncates to goodSize). The CRC passed,
-			// so this is an encoder/decoder mismatch rather than torn
-			// bytes; losing the tail beats refusing to open.
-			return recs, goodSize, nil
+			// Corruption policy (see ReplayEach): stop replay at the
+			// first record that fails to decode and treat everything
+			// from here on as the corrupt tail (Open truncates to
+			// goodSize). The CRC passed, so this is an
+			// encoder/decoder mismatch rather than torn bytes; losing
+			// the tail beats refusing to open.
+			return goodSize, nil
 		}
-		recs = append(recs, rec)
+		if err := fn(rec); err != nil {
+			return goodSize, err
+		}
+		decoded++
 		off += int64(headerSize) + int64(length)
 		goodSize += int64(headerSize) + int64(length)
 	}
+}
+
+// Replay materializes the log as a slice of records: ReplayEach
+// collected whole. Kept for tests and Verify.
+func Replay(path string, cfg *encrypt.Config) (recs []Record, goodSize int64, err error) {
+	goodSize, err = ReplayEach(path, cfg, func(rec Record) error {
+		recs = append(recs, rec)
+		return nil
+	})
+	return recs, goodSize, err
 }
 
 // TruncateTo cuts the file down to goodSize bytes after a partial write.

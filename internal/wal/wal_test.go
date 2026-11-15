@@ -350,3 +350,42 @@ func TestEncryptedReplayKeepsWriteTime(t *testing.T) {
 		t.Fatalf("WriteTime lost across an encrypted WAL: got %d want %d", got, wt)
 	}
 }
+
+// TestRetainedBuffersSnapBack checks that a write burst does not park
+// oversized buffers in the swap forever: after the burst drains, the
+// retained scratch stays within the retain cap instead of holding up
+// to maxBuf until the log closes.
+func TestRetainedBuffersSnapBack(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "wal")
+	w, err := Open(path, false, nil) // async: buffers park between cycles
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	const recSize = 64 << 10
+	for i := 0; i < 384; i++ { // ~24 MiB burst inside one worker tick, below the streamed-record path
+		val := make([]byte, recSize-64)
+		rec := Record{Seq: uint64(i + 1), Entries: []core.Entry{{
+			Kind: core.KindPut, Key: []byte("k"), Value: val,
+			Seq: uint64(i + 1), WriteTime: 1,
+		}}}
+		if err := w.Append(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.cycle(); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	spare := cap(w.spare)
+	enc := cap(w.encbuf)
+	w.mu.Unlock()
+	t.Logf("parked after burst: spare=%d encbuf=%d", spare, enc)
+	if spare > 4<<20 {
+		t.Fatalf("spare parked %d bytes after the burst", spare)
+	}
+	if enc > 4<<20 {
+		t.Fatalf("encbuf parked %d bytes after the burst", enc)
+	}
+}

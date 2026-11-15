@@ -332,15 +332,13 @@ func Open(opts Options) (*DB, error) {
 		}
 	}
 
-	// Recovery: replay the WAL into a fresh memtable.
+	// Recovery: replay the WAL into a fresh memtable. The log is
+	// streamed record by record, so a large one never materializes in
+	// RAM during startup.
 	walPath := wal.SegmentPath(opts.Dir)
-	recs, good, err := wal.Replay(walPath, opts.Encryption)
-	if err != nil {
-		return nil, fmt.Errorf("faze: wal replay: %w", err)
-	}
 	d.mem = memtable.New()
 	maxSeq := m.MaxSeq
-	for _, r := range recs {
+	good, err := wal.ReplayEach(walPath, opts.Encryption, func(r wal.Record) error {
 		for _, e := range r.Entries {
 			if e.Kind == core.KindVPut && len(e.Value) == 16 {
 				p := core.ParseVPtr(e.Value)
@@ -355,6 +353,10 @@ func Open(opts Options) (*DB, error) {
 		if r.Seq > maxSeq {
 			maxSeq = r.Seq
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("faze: wal replay: %w", err)
 	}
 	if good < walSize(walPath) {
 		if err := wal.TruncateTo(walPath, good); err != nil {
@@ -510,15 +512,17 @@ func (d *DB) Recover() error {
 	_ = d.wal.Close()
 
 	walPath := wal.SegmentPath(d.opts.Dir)
-	recs, good, err := wal.Replay(walPath, d.opts.Encryption)
-	if err != nil {
-		return fmt.Errorf("faze: wal replay: %w", err)
-	}
 	mem := memtable.New()
-	for _, r := range recs {
+	n := 0
+	good, err := wal.ReplayEach(walPath, d.opts.Encryption, func(r wal.Record) error {
+		n++
 		for _, e := range r.Entries {
 			mem.Put(e)
 		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("faze: wal replay: %w", err)
 	}
 	if good < walSize(walPath) {
 		if err := wal.TruncateTo(walPath, good); err != nil {
@@ -537,7 +541,7 @@ func (d *DB) Recover() error {
 	}
 	d.wal = w
 	d.mem = mem
-	d.logf("recover: %d wal records replayed, tail truncated to %d bytes", len(recs), good)
+	d.logf("recover: %d wal records replayed, tail truncated to %d bytes", n, good)
 	return nil
 }
 
