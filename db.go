@@ -662,18 +662,13 @@ func (d *DB) Put(key, value []byte) error {
 	}
 	d.applying.Add(1) // the apply (d.commit below) runs outside the lock; Recover waits for it
 	d.commitMu.Unlock()
-	e := core.Entry{Key: append([]byte(nil), key...), Seq: seq}
-	// A value the commit separates into the value log never needs the
-	// upfront copy: the log writes its own bytes and the memtable keeps
-	// only the 16-byte pointer. Inline values are copied here, because
-	// the memtable node references them and the caller is free to
-	// reuse the buffer once Put returns. The condition mirrors
-	// commit's separation check exactly.
-	if d.vlog != nil && int64(len(value)) >= d.opts.ValueLogThreshold {
-		e.Value = value
-	} else {
-		e.Value = append([]byte(nil), value...)
-	}
+	// The arena memtable copies key and value into its own slabs
+	// inside commit, which completes synchronously before Put
+	// returns, so the caller may reuse both buffers the moment this
+	// returns and no upfront copies are needed here. A value the
+	// commit separates into the value log never reaches the memtable
+	// as bytes at all: the record carries the 16-byte pointer.
+	e := core.Entry{Key: key, Value: value, Seq: seq}
 	if len(value) == 0 {
 		e.Kind = core.KindTomb
 	} else {

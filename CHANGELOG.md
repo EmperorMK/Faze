@@ -8,6 +8,7 @@ pressure), so only back-to-back comparisons are quoted.
 
 Memory:
 
+- Memtable rewritten on a full arena: nodes are 48-byte records in pooled 512-node blocks, keys and values append into byte slabs, higher skiplist levels are uint32 towers, all published atomically before a node becomes reachable. An entry used to be 3-4 separate heap objects (~160-208 B overhead, all GC-scanned) and SizeBytes counted only key+value+16, so the memtable overshot its flush threshold; now one object serves a few hundred entries and the threshold means what it says. Back-to-back: memtable Put/Get/walk parity (3.06 vs 3.08 us, 1.57 vs 1.53 us, 4.7 vs 4.8 ms/50k), root PutNoSync 3526 -> 2479 ns/op, growth recipe parity (peak heap 35.0 vs 34.9 MB, RSS 128 vs 125 MB). Honest accounting flushes earlier: the root Get bench, whose 100k-key setup used to ride the undercount and never flush, now crosses the 4 MiB threshold and pays the SST read path, 1329 -> 3154 ns/op; raise Options.MemTableSize if you want that residency back.
 - Fixed three leaks: iterator Close skipped removing the read point when the read sequence
   was 0 and DeleteRange never released its pin at all (minActiveSeq froze, reads pinned
   everything); the conflict map only grew and never pruned (now pruned on snapshot advance,
