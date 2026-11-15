@@ -128,3 +128,22 @@ func BenchmarkPutParallelGroupCommit(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkHas(b *testing.B) {
+	// NoSync: the 100k-key setup is write work only; the benchmark
+	// measures existence checks, which the WAL sync mode does not
+	// touch.
+	d, done := benchDB(b, Options{NoSync: true})
+	defer done()
+	for i := 0; i < 100000; i++ {
+		d.Put([]byte(fmt.Sprintf("k%07d", i)), []byte("v"))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		key := []byte(fmt.Sprintf("k%07d", i%100000))
+		if ok, err := d.Has(key); err != nil || !ok {
+			b.Fatal("missing")
+		}
+	}
+}

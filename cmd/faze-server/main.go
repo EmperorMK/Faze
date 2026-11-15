@@ -522,14 +522,9 @@ func (s *server) keyCount() (int64, error) {
 }
 
 func (s *server) keyExists(key []byte) (bool, error) {
-	_, err := s.db.Get(key)
-	if isNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	// Has answers existence without materializing the value: no vlog
+	// pread, no value copy.
+	return s.db.Has(key)
 }
 
 func (s *server) deleteKeys(keys [][]byte) (int64, error) {

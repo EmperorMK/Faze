@@ -716,6 +716,131 @@ func (d *DB) Get(key []byte) ([]byte, error) {
 	return e.Value, nil
 }
 
+// Has reports whether key holds a live value at the current visible
+// sequence. It walks the same sources as Get but stops at the winning
+// entry's header: no value copy, no value-log deref — a vlog pointer
+// already proves existence. Existence checks (EXISTS, SETNX, DEL)
+// skip the value's memory and I/O entirely.
+func (d *DB) Has(key []byte) (bool, error) {
+	if d.closed.Load() {
+		return false, ErrClosed
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	at := d.visibleSeq.Load()
+	if e, ok := d.mem.Get(key, at); ok {
+		return !e.IsTomb(), nil
+	}
+	for _, m := range d.imms {
+		if e, ok := m.Get(key, at); ok {
+			return !e.IsTomb(), nil
+		}
+	}
+	// L0: newest-first, same span and bloom checks as getEntry.
+	for _, f := range d.levels[0] {
+		r, re, err := d.reader(f)
+		if err != nil {
+			return false, err
+		}
+		first := r.FirstKey()
+		if first != nil && (core.Entry{Key: key}).CompareKey(first) < 0 {
+			re.release()
+			continue
+		}
+		last := r.LastKey()
+		if last != nil && (core.Entry{Key: key}).CompareKey(last) > 0 {
+			re.release()
+			continue
+		}
+		if !r.MayContain(key) {
+			re.release()
+			continue
+		}
+		if e, ok, err := r.Get(key, at); err != nil {
+			re.release()
+			return false, err
+		} else if ok {
+			re.release()
+			return !e.IsTomb(), nil
+		}
+		re.release()
+	}
+	// Deeper levels: files do not overlap; mirror getEntry's sorted
+	// view and its linear fallback.
+	for lv := 1; lv < len(d.levels); lv++ {
+		files, sortedOK := d.sortedView(lv)
+		if !sortedOK {
+			gen0 := atomic.LoadInt64(&d.sortedGen[lv])
+			names := append([]string(nil), d.levels[lv]...)
+			files, sortedOK = d.sortedLevel(lv, names, gen0)
+		}
+		if sortedOK {
+			idx := sort.Search(len(files), func(i int) bool {
+				return (core.Entry{Key: files[i].first}).CompareKey(key) > 0
+			})
+			for j := idx - 1; j >= 0; j-- {
+				if (core.Entry{Key: files[j].last}).CompareKey(key) < 0 {
+					break // the span ends before the key
+				}
+				r, re, err := d.reader(files[j].name)
+				if err != nil {
+					return false, err
+				}
+				if !r.MayContain(key) {
+					re.release()
+					if (core.Entry{Key: files[j].last}).CompareKey(key) > 0 {
+						break // key strictly inside this span: no other file can hold it
+					}
+					continue
+				}
+				if e, gok, err := r.Get(key, at); err != nil {
+					re.release()
+					return false, err
+				} else if gok {
+					re.release()
+					return !e.IsTomb(), nil
+				}
+				re.release()
+				if (core.Entry{Key: files[j].last}).CompareKey(key) > 0 {
+					break
+				}
+				// last == key: a size split can share one boundary key
+				// across two files; keep walking.
+			}
+			continue
+		}
+		for _, f := range d.levels[lv] {
+			r, re, err := d.reader(f)
+			if err != nil {
+				return false, err
+			}
+			first := r.FirstKey()
+			if first != nil && (core.Entry{Key: key}).CompareKey(first) < 0 {
+				re.release()
+				continue
+			}
+			last := r.LastKey()
+			if last != nil && (core.Entry{Key: key}).CompareKey(last) > 0 {
+				re.release()
+				continue
+			}
+			if !r.MayContain(key) {
+				re.release()
+				continue
+			}
+			if e, ok, err := r.Get(key, at); err != nil {
+				re.release()
+				return false, err
+			} else if ok {
+				re.release()
+				return !e.IsTomb(), nil
+			}
+			re.release()
+		}
+	}
+	return false, nil
+}
+
 // derefVLog materializes a value-log pointer into owned bytes. It runs
 // on every read-path return of a found entry, under d.mu: compaction
 // must not delete a drained log file mid-read.
