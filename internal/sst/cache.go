@@ -19,7 +19,7 @@ type Cache struct {
 const (
 	cacheShards = 8
 	// defaultBlockCacheBytes is the shared DB-wide block cache size.
-	defaultBlockCacheBytes = 32 << 20
+	defaultBlockCacheBytes = 2 << 20
 	// minShardCap keeps tiny configured caches from degenerating into
 	// pure misses.
 	minShardCap = 64 << 10

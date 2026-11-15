@@ -132,7 +132,7 @@ type Options struct {
 
 func (o *Options) fill() {
 	if o.MemTableSize <= 0 {
-		o.MemTableSize = 4 << 20
+		o.MemTableSize = 2 << 20 // 2 MiB (accurate arena accounting; max ~6 MiB with the flush backlog)
 	}
 	if o.BlockSize <= 0 {
 		o.BlockSize = 4096
@@ -162,10 +162,10 @@ func (o *Options) fill() {
 		o.MemoryLimitBytes = 0
 	}
 	if o.BlockCacheBytes == 0 {
-		o.BlockCacheBytes = 32 << 20
+		o.BlockCacheBytes = 2 << 20
 	}
 	if o.MaxOpenReaders == 0 {
-		o.MaxOpenReaders = 512
+		o.MaxOpenReaders = 64
 	}
 	if o.ValueLogThreshold == 0 {
 		o.ValueLogThreshold = 4 << 20
