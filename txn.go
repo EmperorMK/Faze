@@ -1,6 +1,7 @@
 package faze
 
 import (
+	"bytes"
 	"context"
 	"sort"
 	"sync"
@@ -114,16 +115,10 @@ func (t *Txn) Scan(start, end []byte) ([]core.Entry, error) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	merged := map[string]core.Entry{}
-	for _, e := range base {
-		merged[string(e.Key)] = e
-		t.reads[string(e.Key)] = struct{}{}
-	}
+	// base is sorted and the writes sort too, so a 2-way merge builds
+	// the result directly instead of parking every row in a map.
+	writes := make([]core.Entry, 0, len(t.writes))
 	for k, e := range t.writes {
-		if e.IsTomb() {
-			delete(merged, k)
-			continue
-		}
 		if e.CompareKey([]byte(k)) != 0 {
 			e.Key = []byte(k)
 		}
@@ -133,14 +128,39 @@ func (t *Txn) Scan(start, end []byte) ([]core.Entry, error) {
 		if end != nil && e.CompareKey(end) > 0 {
 			continue
 		}
-		merged[k] = e
-		t.reads[k] = struct{}{}
+		writes = append(writes, e)
 	}
-	out := make([]core.Entry, 0, len(merged))
-	for _, e := range merged {
-		out = append(out, e)
+	sort.Slice(writes, func(i, j int) bool { return bytes.Compare(writes[i].Key, writes[j].Key) < 0 })
+	out := make([]core.Entry, 0, len(base)+len(writes))
+	i, j := 0, 0
+	for i < len(base) || j < len(writes) {
+		if j >= len(writes) {
+			out = append(out, base[i])
+			t.reads[string(base[i].Key)] = struct{}{}
+			i++
+			continue
+		}
+		if i < len(base) {
+			switch bytes.Compare(base[i].Key, writes[j].Key) {
+			case -1:
+				out = append(out, base[i])
+				t.reads[string(base[i].Key)] = struct{}{}
+				i++
+				continue
+			case 0:
+				// The transaction's own write shadows the base row;
+				// the key was still read either way.
+				t.reads[string(base[i].Key)] = struct{}{}
+				i++
+			}
+		}
+		e := writes[j]
+		t.reads[string(e.Key)] = struct{}{}
+		j++
+		if !e.IsTomb() {
+			out = append(out, e)
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return core.Compare(out[i], out[j]) < 0 })
 	return out, nil
 }
 

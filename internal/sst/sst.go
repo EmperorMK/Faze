@@ -443,6 +443,7 @@ type Reader struct {
 	bloomOff     int64
 	bloomLen     uint64
 	firstKey     []byte
+	firstKeyOnce sync.Once           // guards the lazy block-0 decode of firstKey
 	fc           *encrypt.FileCipher // at-rest decryption; nil = plaintext file
 	cache        *blockCache         // bounded cache of crc-verified data blocks
 	shared       *Cache              // DB-wide shared block cache (replaces the private one when set)
@@ -680,25 +681,24 @@ func (r *Reader) MayContain(key []byte) bool {
 }
 
 // FirstKey returns the file's smallest key (lazily decoded from block 0).
+// sync.Once makes the lazy decode race-free and decode-only-the-key keeps
+// block 0's values from being materialized just to learn a span boundary.
 func (r *Reader) FirstKey() []byte {
-	if r.firstKey != nil {
-		return r.firstKey
-	}
-	if len(r.index) == 0 {
-		return nil
-	}
-	b, err := r.Block(0)
-	if err != nil {
-		return nil
-	}
-	e, n := decodeEntry(b, r.ver >= 4)
-	if n <= 0 {
-		return nil
-	}
-	r.mu.Lock()
-	r.firstKey = e.Key
-	r.mu.Unlock()
-	return e.Key
+	r.firstKeyOnce.Do(func() {
+		if len(r.index) == 0 {
+			return
+		}
+		b, err := r.Block(0)
+		if err != nil {
+			return
+		}
+		kl, n := binary.Uvarint(b)
+		if n <= 0 || kl > uint64(len(b)-n) {
+			return
+		}
+		r.firstKey = append([]byte(nil), b[n:n+int(kl)]...)
+	})
+	return r.firstKey
 }
 
 // readChecksummed reads a crc-prefixed block at off. With fc set the
@@ -826,26 +826,18 @@ func (r *Reader) Get(key []byte, at uint64) (core.Entry, bool, error) {
 }
 
 // decodeGet scans a data block for key's newest version <= at.
-// decodeScratch is a reusable decode buffer pair.
-type decodeScratch struct {
-	key, val []byte
-}
-
-var scratchPool = sync.Pool{New: func() any { return new(decodeScratch) }}
-
-// decodeGet scans a block for key's newest version <= at, decoding into
-// pooled scratch buffers and copying only the winning entry.
+// decodeGet scans a block for key's newest version <= at and returns a
+// borrowed entry aliasing the block's bytes; the caller copies what it
+// keeps (db.getEntry copies the winning value once).
 func decodeGet(b []byte, key []byte, at uint64, hasTime bool) (core.Entry, bool) {
-	sc := scratchPool.Get().(*decodeScratch)
-	defer scratchPool.Put(sc)
 	var best core.Entry
 	found := false
 	pos := 0
 	for pos < len(b) {
 		// Decode just the key length and compare the raw key bytes in
 		// place first. A non-matching entry skips the rest of its
-		// header and value without touching the scratch buffers; only
-		// an actual key match pays for a full decode-and-copy.
+		// header and value without any decode at all; only an actual
+		// key match pays for a decode.
 		kl, n := binary.Uvarint(b[pos:])
 		if n <= 0 {
 			return core.Entry{}, false
@@ -866,18 +858,13 @@ func decodeGet(b []byte, key []byte, at uint64, hasTime bool) (core.Entry, bool)
 		if c > 0 {
 			break
 		}
-		e, n := decodeEntryInto(b[pos:], sc.key, sc.val, hasTime)
+		e, n := decodeEntryBorrowed(b[pos:], hasTime)
 		if n <= 0 {
 			return core.Entry{}, false
 		}
-		sc.key, sc.val = e.Key, e.Value
 		pos += n
 		if e.Seq <= at && (!found || e.Seq > best.Seq) {
-			// Winner: copy out of the scratch buffers.
-			best.Key = append([]byte(nil), e.Key...)
-			best.Value = append([]byte(nil), e.Value...)
-			best.Seq, best.Kind = e.Seq, e.Kind
-			found = true
+			best, found = e, true
 		}
 	}
 	return best, found
@@ -914,10 +901,11 @@ func skipEntry(b []byte, pos int, hasTime bool) int {
 	return pos + int(vl)
 }
 
-// decodeEntryInto decodes one entry into reusable key/value buffers
-// (append semantics; the buffers grow as needed). The returned Entry
-// aliases the buffers and stays valid only until the next decode.
-func decodeEntryInto(b []byte, keyBuf, valBuf []byte, hasTime bool) (core.Entry, int) {
+// decodeEntryBorrowed decodes one entry borrowing the block's bytes:
+// key and value subslice b directly (3-index capped, so an append on a
+// borrowed slice cannot stomp a neighbour). The result is valid only
+// while the block stays alive; internal consumers copy what they keep.
+func decodeEntryBorrowed(b []byte, hasTime bool) (core.Entry, int) {
 	pos := 0
 	kl, n := binary.Uvarint(b[pos:])
 	if n <= 0 {
@@ -927,7 +915,7 @@ func decodeEntryInto(b []byte, keyBuf, valBuf []byte, hasTime bool) (core.Entry,
 	if kl > uint64(len(b)-pos) {
 		return core.Entry{}, 0
 	}
-	keyBuf = append(keyBuf[:0], b[pos:pos+int(kl)]...)
+	key := b[pos : pos+int(kl) : pos+int(kl)]
 	pos += int(kl)
 	if pos >= len(b) {
 		return core.Entry{}, 0
@@ -955,9 +943,9 @@ func decodeEntryInto(b []byte, keyBuf, valBuf []byte, hasTime bool) (core.Entry,
 	if vl > uint64(len(b)-pos) {
 		return core.Entry{}, 0
 	}
-	valBuf = append(valBuf[:0], b[pos:pos+int(vl)]...)
+	val := b[pos : pos+int(vl) : pos+int(vl)]
 	pos += int(vl)
-	return core.Entry{Key: keyBuf, Value: valBuf, Seq: seq, Kind: kind, WriteTime: wt}, pos
+	return core.Entry{Key: key, Value: val, Seq: seq, Kind: kind, WriteTime: wt}, pos
 }
 
 // decodeEntry decodes one entry; returns bytes consumed, or n<=0 on error.
@@ -1049,7 +1037,7 @@ func (r *Reader) SeekGE(start []byte, at uint64) (*BlockIter, error) {
 		}
 		it.buf, it.pos = b, 0
 		for it.pos < len(it.buf) {
-			e, n := decodeEntryInto(it.buf[it.pos:], it.keyBuf, it.valBuf, r.ver >= 4)
+			e, n := decodeEntryBorrowed(it.buf[it.pos:], r.ver >= 4)
 			if n <= 0 {
 				return nil, fmt.Errorf("sst: bad block: %w", core.ErrCorrupt)
 			}

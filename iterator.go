@@ -270,21 +270,17 @@ func (it *Iterator) fetch() bool {
 	}
 }
 
+// yield parks the next entry in it.cur without copying: the iterator's
+// contract says decoded buffers are reused between Next calls, so a
+// caller copies whatever it keeps past the next step (every internal
+// consumer does). Storage entries borrow their block's bytes, keys-only
+// rows never materialize values, and an owned entry's value is bytes
+// just read from the value log that nobody else writes.
 func (it *Iterator) yield(e core.Entry, owned bool) {
-	switch {
-	case it.keysOnly:
-		// Keys-only pass: values are never materialized, so none
-		// are copied.
-		it.cur = core.Entry{Key: append([]byte(nil), e.Key...), Seq: e.Seq, Kind: e.Kind, WriteTime: e.WriteTime}
-	case owned:
-		// The value is bytes this iterator just read from the value
-		// log, a fresh allocation nobody else writes: only the key
-		// needs a copy.
-		it.cur = e
-		it.cur.Key = append([]byte(nil), e.Key...)
-	default:
-		it.cur = copyEntry(e)
+	if it.keysOnly {
+		e.Value = nil // keys-only pass: values are never materialized
 	}
+	it.cur = e
 	it.last = append(it.last[:0], e.Key...)
 	it.have = true
 }
@@ -330,6 +326,18 @@ func derefCopy(e core.Entry) core.Entry {
 		return c
 	}
 	return copyEntry(e)
+}
+
+// valueCopy owns what a value-only read keeps: Get discards the key,
+// so only the value needs a private copy. A value-log pointer needs no
+// copy: derefVLog replaces it with bytes freshly read from the log.
+func valueCopy(e core.Entry) core.Entry {
+	if e.Kind == core.KindVPut {
+		return e
+	}
+	c := e
+	c.Value = append([]byte(nil), e.Value...)
+	return c
 }
 
 func copyEntry(e core.Entry) core.Entry {

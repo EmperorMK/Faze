@@ -51,6 +51,30 @@ func BenchmarkPutNoSync(b *testing.B) {
 	}
 }
 
+func BenchmarkKeys(b *testing.B) {
+	// NoSync: the 100k-key setup is write work only; the benchmark
+	// measures the keyspace walk, which the WAL sync mode does not
+	// touch.
+	db, done := benchDB(b, Options{NoSync: true})
+	defer done()
+	for i := 0; i < 100000; i++ {
+		key := []byte(fmt.Sprintf("key%06d", i))
+		if err := db.Put(key, []byte("v")); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		keys, err := db.Keys(nil, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(keys) != 100000 {
+			b.Fatalf("got %d keys", len(keys))
+		}
+	}
+}
+
 func BenchmarkGet(b *testing.B) {
 	// NoSync: the 100k-key setup is write work only; the benchmark
 	// measures reads, which the WAL sync mode does not touch.

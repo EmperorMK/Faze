@@ -863,10 +863,11 @@ func (d *DB) getEntry(key []byte, at uint64) (core.Entry, bool, error) {
 			re.release()
 			return core.Entry{}, false, err
 		} else if ok {
-			// Get copies the winner out of the mmap, so the borrow
-			// ends here and the value is handed back as owned bytes.
+			// decodeGet returned a borrow of the block's bytes; the
+			// caller of getEntry only wants the value, so copy that
+			// once here and let the key go.
 			re.release()
-			de, derr := d.derefVLog(derefCopy(e))
+			de, derr := d.derefVLog(valueCopy(e))
 			return de, true, derr
 		}
 		re.release()
@@ -1337,24 +1338,22 @@ func (d *DB) scanRange(ctx context.Context, start, end []byte, at uint64) ([]cor
 		if e.IsTomb() {
 			continue
 		}
-		derefed := false
 		if e.Kind == core.KindVPut {
 			de, err := d.derefVLog(e)
 			if err != nil {
 				return nil, err
 			}
-			e = de
-			derefed = true // the value is bytes just read from the log
+			e = de // the value is bytes just read from the log
 		}
-		// Copy what we keep: the key always, the value only when it
-		// is not already a fresh allocation from the value log.
-		val := e.Value
-		if !derefed {
-			val = append([]byte(nil), e.Value...)
-		}
+		// Pack what we keep: key and value share one backing slice
+		// (3-index capped key), halving the heap objects per row.
+		kv := make([]byte, len(e.Key)+len(e.Value))
+		copy(kv, e.Key)
+		copy(kv[len(e.Key):], e.Value)
+		k := len(e.Key)
 		out = append(out, core.Entry{
-			Key:   append([]byte(nil), e.Key...),
-			Value: val,
+			Key:   kv[:k:k],
+			Value: kv[k:],
 			Seq:   e.Seq, Kind: e.Kind,
 		})
 	}

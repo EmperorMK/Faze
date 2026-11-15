@@ -87,7 +87,7 @@ func (it *BlockIter) Next() bool {
 			}
 			continue
 		}
-		e, n := decodeEntry(it.buf[it.pos:], it.r.ver >= 4)
+		e, n := decodeEntryBorrowed(it.buf[it.pos:], it.r.ver >= 4)
 		if n <= 0 {
 			it.err, it.valid = errors.New("sst: bad block decode"), false
 			return false

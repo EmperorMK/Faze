@@ -2,6 +2,8 @@
 
 ## Unreleased (2026-11-15)
 
+- reads: block decode borrows the block's bytes instead of copying every entry (audit item 3); get copies only the winning value (key is discarded by every caller); keys-only walks never materialize values; scan rows pack key and value into one allocation; first-key spans decode once and race-free; txn scan merges two sorted streams instead of parking rows in a map
+
 Perf/memory audit round: 14 items from a targeted audit, implemented one at a time with a
 same-day old-vs-new bench on each. Bench numbers move several-fold with machine state (GC
 pressure), so only back-to-back comparisons are quoted.
