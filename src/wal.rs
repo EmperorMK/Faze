@@ -45,6 +45,9 @@ fn clone_err(e: &FazeError) -> FazeError {
 
 #[inline]
 fn fdatasync(f: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::fsync(f.as_raw_fd()) };
+    #[cfg(not(target_os = "macos"))]
     let rc = unsafe { libc::fdatasync(f.as_raw_fd()) };
     if rc == 0 {
         Ok(())
