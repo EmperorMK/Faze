@@ -1,0 +1,51 @@
+[package]
+name = "faze"
+version = "0.2.0"
+edition = "2021"
+description = "LSM-tree key/value storage engine with WAL crash recovery, MVCC transactions, leveled compaction, value log, and at-rest encryption"
+
+[lib]
+name = "faze"
+path = "src/lib.rs"
+
+[[bin]]
+name = "faze"
+path = "src/bin/faze.rs"
+
+[[bin]]
+name = "faze-mcp"
+path = "src/bin/faze-mcp.rs"
+
+[[bin]]
+name = "faze-server"
+path = "src/bin/faze-server.rs"
+
+[[bench]]
+name = "faze_bench"
+harness = false
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+bytes = "1"
+crc32c = "0.6"
+libc = "0.2"
+parking_lot = "0.12"
+rand = "0.8"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

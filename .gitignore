@@ -5,3 +5,4 @@ faze-data/
 db.test
 benchquery-data/
 /faze-mcp
+/target
