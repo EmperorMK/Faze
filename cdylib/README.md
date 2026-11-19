@@ -1,6 +1,6 @@
 # faze-cdylib
 
-C ABI wrapper over the faze crate, for embedding faze-rust from languages that
+C ABI wrapper over the faze crate, for embedding faze from languages that
 cannot link Rust directly (Go via cgo, Python via ctypes, ...).
 
 Benchmarked against in-process Go faze on 5M keys x 100B values through a Go
