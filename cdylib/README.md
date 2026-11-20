@@ -22,8 +22,11 @@ Produces `target/release/libfaze_cdylib.so` (`.dylib` / `.dll` elsewhere).
 |---|---|
 | `fz_open(dir, no_sync, memtable_mb)` | open a DB; returns handle or NULL |
 | `fz_put(db, key, klen, val, vlen)` | 0 ok, -2 engine error, -3 panic |
-| `fz_get(db, key, klen, out, cap)` | value length (>0), 0 missing, negative error |
+| `fz_get(db, key, klen, out, cap)` | value length (>0), 0 for an empty value, negative error when the key is missing or deleted (-2) |
 | `fz_keys_collect(db, out_len)` | u64 count then u32 length + bytes per key; free with fz_free |
+| `fz_delete(db, key, klen)` | 0 ok, -2 engine error, -3 panic |
+| `fz_keys_range(db, start, slen, end, elen, out_len)` | ranged keys, half-open [start, end) (end exclusive); NULL or empty bound = unbounded on that side; same u64 count + u32 length + bytes shape as fz_keys_collect; free with fz_free |
+| `fz_open_keyed(dir, no_sync, memtable_mb, key, klen)` | open with at-rest encryption; `key` is raw key material (>= 8 bytes, AES-256-GCM); NULL or empty key = unencrypted open, same as fz_open |
 | `fz_free(ptr, len)` | free a buffer returned by fz_keys_collect |
 | `fz_close(db)` | flush + close; 0 ok |
 | `fz_noop()` | FFI overhead baseline |
@@ -40,6 +43,9 @@ All functions are panic-safe (catch_unwind at the boundary).
     long  fz_get(void* db, const uint8_t* key, size_t klen, uint8_t* out, size_t cap);
     uint8_t* fz_keys_collect(void* db, size_t* out_len);
     void  fz_free(void* p, size_t len);
+    int   fz_delete(void* db, const uint8_t* key, size_t klen);
+    uint8_t* fz_keys_range(void* db, const uint8_t* start, size_t slen, const uint8_t* end, size_t elen, size_t* out_len);
+    void* fz_open_keyed(const char* dir, int no_sync, int memtable_mb, const uint8_t* key, size_t klen);
     int   fz_close(void* db);
     void  fz_noop(void);
     */
