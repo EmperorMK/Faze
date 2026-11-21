@@ -1024,18 +1024,37 @@ impl DbInner {
 
     pub(crate) fn get_value_only(&self, key: &[u8], at: u64) -> Result<Option<Vec<u8>>> {
         let st = self.mu.read();
+        // A vlog pointer that cannot be read (a tail that never landed,
+        // a torn frame) must not sink the whole key: fall back to the
+        // next-older readable version instead.
+        let mut first_err: Option<FazeError> = None;
         if let Some(e) = st.mem.get(key, at) {
             if e.is_tomb() {
                 return Ok(None);
             }
-            return self.deref_vlog_bytes(e.kind, e.value, key).map(Some);
+            match self.deref_vlog_bytes(e.kind, e.value, key) {
+                Ok(v) => return Ok(Some(v)),
+                Err(err) => first_err = Some(err),
+            }
         }
         for m in &st.imms {
             if let Some(e) = m.get(key, at) {
                 if e.is_tomb() {
+                    if first_err.is_some() {
+                        // An older tombstone cannot win over the newest
+                        // value we failed to read: keep looking.
+                        continue;
+                    }
                     return Ok(None);
                 }
-                return self.deref_vlog_bytes(e.kind, e.value, key).map(Some);
+                match self.deref_vlog_bytes(e.kind, e.value, key) {
+                    Ok(v) => return Ok(Some(v)),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
         }
         for f in &st.levels[0] {
@@ -1056,9 +1075,19 @@ impl DbInner {
             }
             if let Some((kind, _seq, _wt, val_bytes)) = r.get(key, at)? {
                 if kind == KIND_TOMB {
-                    return Ok(None);
+                    if first_err.is_none() {
+                        return Ok(None);
+                    }
+                } else {
+                    match self.deref_vlog_bytes(kind, &val_bytes, key) {
+                        Ok(v) => return Ok(Some(v)),
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
                 }
-                return self.deref_vlog_bytes(kind, &val_bytes, key).map(Some);
             }
         }
         for lv in 1..st.levels.len() {
@@ -1080,9 +1109,19 @@ impl DbInner {
                     }
                     if let Some((kind, _seq, _wt, val_bytes)) = r.get(key, at)? {
                         if kind == KIND_TOMB {
-                            return Ok(None);
+                            if first_err.is_none() {
+                                return Ok(None);
+                            }
+                        } else {
+                            match self.deref_vlog_bytes(kind, &val_bytes, key) {
+                                Ok(v) => return Ok(Some(v)),
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
                         }
-                        return self.deref_vlog_bytes(kind, &val_bytes, key).map(Some);
                     }
                     if lf.last.as_slice() > key {
                         break;
@@ -1108,11 +1147,24 @@ impl DbInner {
                 }
                 if let Some((kind, _seq, _wt, val_bytes)) = r.get(key, at)? {
                     if kind == KIND_TOMB {
-                        return Ok(None);
+                        if first_err.is_none() {
+                            return Ok(None);
+                        }
+                    } else {
+                        match self.deref_vlog_bytes(kind, &val_bytes, key) {
+                            Ok(v) => return Ok(Some(v)),
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
                     }
-                    return self.deref_vlog_bytes(kind, &val_bytes, key).map(Some);
                 }
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(None)
     }
