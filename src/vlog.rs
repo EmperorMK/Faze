@@ -388,3 +388,46 @@ fn preadv_pair(
     }
     Ok(done)
 }
+
+/// Walk a vlog file's frame extents on disk and return the byte offset
+/// where the last full frame ends. Read-only: a torn tail is reported,
+/// never truncated (open's validate does that; `repair` does it with the
+/// manifest rewritten alongside).
+pub fn probe_file(dir: &Path, fid: u32, cfg: Option<&EncryptionConfig>) -> Result<i64> {
+    let path = dir.join(file_name(fid));
+    let f = OpenOptions::new().read(true).open(&path)?;
+    let size = f.metadata()?.len() as i64;
+    if size == 0 {
+        return Ok(0);
+    }
+    let mut hdr_len: i64 = 0;
+    if size >= 16 {
+        let mut prefix = [0u8; 16];
+        f.read_exact_at(&mut prefix, 0)?;
+        if encrypt::is_encrypted(&prefix) {
+            cfg.ok_or_else(|| FazeError::Encrypted(format!("vlog {}", path.display())))?;
+            hdr_len = encrypt::header_len(&prefix)? as i64;
+        }
+    }
+    let mut off = hdr_len;
+    loop {
+        let mut hdr = [0u8; FRAME_HDR_SIZE];
+        let mut read_n = 0usize;
+        while read_n < FRAME_HDR_SIZE {
+            let n = f.read_at(&mut hdr[read_n..], (off + read_n as i64) as u64)?;
+            if n == 0 {
+                break;
+            }
+            read_n += n;
+        }
+        if read_n < FRAME_HDR_SIZE {
+            break;
+        }
+        let plen = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as i64;
+        if off + FRAME_HDR_SIZE as i64 + plen > size {
+            break;
+        }
+        off += FRAME_HDR_SIZE as i64 + plen;
+    }
+    Ok(off)
+}

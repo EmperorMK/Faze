@@ -30,7 +30,7 @@ pub use crate::profile::{valid_profiles, Profile};
 pub use crate::retention::{GroupFn, RetentionRule};
 pub use crate::snapshot::Snapshot;
 pub use crate::txn::Txn;
-pub use crate::verify::{verify, FileStatus};
+pub use crate::verify::{repair, verify, FileStatus};
 
 #[cfg(test)]
 mod whitebox_tests;

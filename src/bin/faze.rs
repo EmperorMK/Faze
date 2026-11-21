@@ -10,7 +10,7 @@ use rand::SeedableRng;
 use serde_json::{json, Map, Value};
 
 use faze::server::load_encryption_key;
-use faze::{verify, FazeError, Options, DB};
+use faze::{repair, verify, FazeError, Options, DB};
 
 fn enc_bytes(b: &[u8]) -> Value {
     match std::str::from_utf8(b) {
@@ -50,6 +50,8 @@ fn usage() -> ! {
   faze --dir DIR delete KEY
   faze --dir DIR scan START END
   faze --dir DIR stats
+  faze --dir DIR verify             check manifest, ssts, wal and vlog extents
+  faze --dir DIR repair             clamp the manifest's vlog_live to the files' real sizes
   faze --dir DIR compact --full   compact every level down to the bottom
   faze --dir DIR backup DSTDIR
   faze --dir DIR restore BACKUPDIR NEWDIR
@@ -299,6 +301,21 @@ fn main() {
             process::exit(1);
         }
         println!("verify: all files pass");
+        return;
+    }
+
+    if cmd == "repair" {
+        let acts = match repair(Path::new(&flags.dir), enc_cfg.as_deref()) {
+            Ok(a) => a,
+            Err(e) => fatal_err(e),
+        };
+        if acts.is_empty() {
+            println!("repair: manifest already consistent");
+        } else {
+            for a in &acts {
+                println!("{}", a);
+            }
+        }
         return;
     }
 

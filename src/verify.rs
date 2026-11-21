@@ -1,11 +1,12 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use crate::core::{FazeError, Result};
 use crate::encrypt::EncryptionConfig;
-use crate::manifest::{read_manifest, MANIFEST_NAME};
+use crate::manifest::{read_manifest, write_manifest, MANIFEST_NAME};
 use crate::sst;
+use crate::vlog;
 use crate::wal;
 
 #[derive(Debug)]
@@ -136,5 +137,128 @@ pub fn verify(dir: &Path, cfg: Option<&EncryptionConfig>) -> Result<Vec<FileStat
         out.push(st);
     }
 
+    // Vlog files: walk frame extents and cross-check the manifest's live
+    // counts against what the files actually hold.
+    let mut vlog_ids: Vec<u32> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix("vlog-").and_then(|r| r.strip_suffix(".log")) {
+                if let Ok(id) = rest.parse::<u32>() {
+                    vlog_ids.push(id);
+                }
+            }
+        }
+    }
+    vlog_ids.sort_unstable();
+
+    let mut live_unseen: HashMap<String, i64> = manifest_opt
+        .as_ref()
+        .map(|m| m.vlog_live.clone())
+        .unwrap_or_default();
+
+    for fid in vlog_ids {
+        let mut st = FileStatus {
+            name: vlog::file_name(fid),
+            kind: "vlog".to_string(),
+            ok: false,
+            note: String::new(),
+            err: None,
+        };
+        match vlog::probe_file(dir, fid, cfg) {
+            Err(e) => st.err = Some(e),
+            Ok(good) => {
+                let size = fs::metadata(dir.join(vlog::file_name(fid)))
+                    .map(|md| md.len() as i64)
+                    .unwrap_or(0);
+                st.ok = true;
+                st.note = if good < size {
+                    format!("{} of {} bytes in full frames (torn tail)", good, size)
+                } else {
+                    format!("{} bytes in full frames", good)
+                };
+                let key = fid.to_string();
+                if let Some(live) = live_unseen.get(&key).copied() {
+                    if live > good {
+                        st.ok = false;
+                        st.err = Some(FazeError::Other(format!(
+                            "manifest claims {} live bytes but the file holds {} in full frames",
+                            live, good
+                        )));
+                    }
+                    live_unseen.remove(&key);
+                }
+            }
+        }
+        out.push(st);
+    }
+    for (k, live) in live_unseen {
+        let name = k
+            .parse::<u32>()
+            .map(vlog::file_name)
+            .unwrap_or_else(|_| format!("vlog-{}.log", k));
+        out.push(FileStatus {
+            name,
+            kind: "vlog".to_string(),
+            ok: false,
+            note: String::new(),
+            err: Some(FazeError::Other(format!(
+                "listed in the manifest ({} live bytes) but no such file on disk",
+                live
+            ))),
+        });
+    }
+
     Ok(out)
+}
+
+/// Repair mode: clamp the manifest's live vlog counts to what the files
+/// actually hold, dropping entries whose files are gone or unreadable,
+/// and rewrite the manifest when anything changed. Returns one line per
+/// action taken (empty when the manifest is already consistent).
+pub fn repair(dir: &Path, cfg: Option<&EncryptionConfig>) -> Result<Vec<String>> {
+    let mut acts: Vec<String> = Vec::new();
+    let mut m = read_manifest(dir, cfg)
+        .map_err(|e| FazeError::Other(format!("cannot read the manifest: {}", e)))?;
+    let mut changed = false;
+    let keys: Vec<String> = m.vlog_live.keys().cloned().collect();
+    for k in keys {
+        let fid = match k.parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => {
+                acts.push(format!("vlog_live key {:?} is not a file id, dropped", k));
+                m.vlog_live.remove(&k);
+                changed = true;
+                continue;
+            }
+        };
+        match vlog::probe_file(dir, fid, cfg) {
+            Ok(good) => {
+                let live = m.vlog_live[&k];
+                if live > good {
+                    m.vlog_live.insert(k.clone(), good);
+                    acts.push(format!(
+                        "vlog-{}: clamped live bytes {} -> {} (what the file actually holds)",
+                        k, live, good
+                    ));
+                    changed = true;
+                }
+            }
+            Err(FazeError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                m.vlog_live.remove(&k);
+                acts.push(format!("vlog-{}: no such file on disk, entry dropped", k));
+                changed = true;
+            }
+            Err(e) => {
+                m.vlog_live.remove(&k);
+                acts.push(format!("vlog-{}: file unreadable ({}), entry dropped", k, e));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        write_manifest(dir, &m, cfg)?;
+        acts.push("manifest rewritten".to_string());
+    }
+    Ok(acts)
 }
