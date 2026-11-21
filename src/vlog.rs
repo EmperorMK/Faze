@@ -47,6 +47,12 @@ pub struct ValueLog {
 }
 
 impl ValueLog {
+    /// Post-validation byte size of every open vlog file, for open-time
+    /// accounting clamps.
+    pub fn file_sizes(&self) -> HashMap<u32, i64> {
+        let inner = self.mu.lock();
+        inner.files.iter().map(|(&fid, st)| (fid, st.size)).collect()
+    }
     pub fn open(dir: &Path, cfg: Option<Arc<EncryptionConfig>>) -> Result<Self> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(dir)? {

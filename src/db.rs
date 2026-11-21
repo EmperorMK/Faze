@@ -502,6 +502,34 @@ impl DB {
             }
             Ok(())
         })?;
+        // Clamp live vlog accounting to what the files actually hold: a tail
+        // that never landed (fsync lying through a hard kill) otherwise leaves
+        // live counts pointing past EOF, and reads of those pointers error
+        // instead of falling back to an older version.
+        if let Some(vl) = &vlog_opt {
+            if let Some(live) = vlog_live_opt.as_mut() {
+                let sizes = vl.file_sizes();
+                let mut clamped: Vec<String> = Vec::new();
+                live.retain(|&fid, bytes| match sizes.get(&fid) {
+                    Some(&size) if size < *bytes => {
+                        clamped.push(format!("vlog-{:06}.log: {} -> {} bytes", fid, bytes, size));
+                        *bytes = size;
+                        true
+                    }
+                    Some(_) => true,
+                    None => {
+                        clamped.push(format!(
+                            "vlog-{:06}.log: missing from disk, dropped {} phantom bytes",
+                            fid, bytes
+                        ));
+                        false
+                    }
+                });
+                for line in &clamped {
+                    eprintln!("faze: open: clamped live vlog bytes ({})", line);
+                }
+            }
+        }
         if replay_flushed {
             // Everything replayed is now durable in SSTs: record the WAL's
             // vlog refs and high-water seq in the manifest, then drop the WAL.
