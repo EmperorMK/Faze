@@ -471,7 +471,8 @@ impl DB {
         }
 
         let wal_path = wal::segment_path(&opts.dir);
-        let mem = Arc::new(Memtable::new());
+        let mut mem = Arc::new(Memtable::new());
+        let mut replay_flushed = false;
         let mut max_seq = m.max_seq;
         let mut mem_vlog_ref = 0i64;
         let good = wal::replay_each(&wal_path, opts.encryption.as_deref(), |r| {
@@ -484,12 +485,35 @@ impl DB {
                     }
                 }
                 mem.put(&e.key, &e.value, e.seq, e.kind, e.write_time);
+                // Bound open memory: flush the replaying memtable to an SST at
+                // the configured cap instead of holding the whole WAL in RAM.
+                if opts.memtable_size > 0 && mem.size_bytes() >= opts.memtable_size {
+                    let fid = m.next_file_id;
+                    m.next_file_id += 1;
+                    let name = format!("{:08}.sst", fid);
+                    write_replay_sst(&opts.dir, &name, opts.block_size, opts.encryption.as_deref(), &mem)?;
+                    m.levels[0].insert(0, name);
+                    replay_flushed = true;
+                    mem = Arc::new(Memtable::new());
+                }
             }
             if r.seq > max_seq {
                 max_seq = r.seq;
             }
             Ok(())
         })?;
+        if replay_flushed {
+            // Everything replayed is now durable in SSTs: record the WAL's
+            // vlog refs and high-water seq in the manifest, then drop the WAL.
+            if let Some(live) = vlog_live_opt.as_ref() {
+                m.vlog_live = live.iter().map(|(&fid, &v)| (fid.to_string(), v)).collect();
+            }
+            if max_seq > m.max_seq {
+                m.max_seq = max_seq;
+            }
+            crate::manifest::write_manifest(&opts.dir, &m, opts.encryption.as_deref())?;
+            wal::truncate_to(&wal_path, 0)?;
+        }
         if good < wal::wal_size(&wal_path) {
             wal::truncate_to(&wal_path, good)?;
         }
@@ -1553,4 +1577,23 @@ pub(crate) fn now_unix_nanos() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+// Writes one memtable to a fresh SST during WAL replay, so open never holds
+// the whole WAL in RAM.
+fn write_replay_sst(
+    dir: &std::path::Path,
+    name: &str,
+    block_size: usize,
+    enc: Option<&EncryptionConfig>,
+    mem: &Memtable,
+) -> Result<()> {
+    let path = dir.join(name);
+    let mut w = crate::sst::Writer::create(&path, block_size, enc)?;
+    let mut it = mem.iter();
+    while it.advance() {
+        w.add(it.entry());
+    }
+    w.finish()?;
+    crate::vlog::sync_dir(dir)
 }
