@@ -618,3 +618,110 @@ fn test_corrupt_sst_and_closed_semantics() {
     assert!(tx.get(b"a").unwrap_err().is_closed());
     assert!(tx.commit().unwrap_err().is_closed());
 }
+
+#[test]
+fn wal_checkpoint_explicit_truncates_and_recovers() {
+    let dir = TempDir::new().unwrap();
+    let d = open_test(
+        dir.path(),
+        Some(Options {
+            // Big memtable: no rotation, so the only WAL truncation that can
+            // run is the explicit checkpoint under test.
+            memtable_size: 8 << 20,
+            wal_buffer_kb: 8,
+            no_sync: true,
+            ..Default::default()
+        }),
+    );
+    // ~1.9 MB of payload so wal.log on disk shows real bytes before the flush.
+    for i in 0..8000 {
+        d.put(
+            format!("k{:05}", i).as_bytes(),
+            vec![b'v'; 200].as_slice(),
+        )
+        .unwrap();
+    }
+    let wal_path = wal::segment_path(dir.path());
+    // no_sync mode flushes the WAL asynchronously; give the sync thread a
+    // moment so the on-disk journal shows real bytes before the checkpoint.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut before = 0u64;
+    while Instant::now() < deadline {
+        before = fs::metadata(&wal_path).unwrap().len();
+        if before > 300 << 10 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(before > 300 << 10, "wal should hold the writes: {}", before);
+
+    d.flush().unwrap();
+
+    let after = fs::metadata(&wal_path).unwrap().len();
+    assert!(after <= 64, "wal should be truncated, got {}", after);
+    for i in 0..8000 {
+        let v = d.get(format!("k{:05}", i).as_bytes()).unwrap();
+        assert_eq!(v, vec![b'v'; 200]);
+    }
+    assert_eq!(d.inner().wal_bytes_est.load(AtomOrd::Relaxed), 0);
+    d.close().unwrap();
+
+    let d2 = open_test(dir.path(), None);
+    for i in 0..8000 {
+        let v = d2.get(format!("k{:05}", i).as_bytes()).unwrap();
+        assert_eq!(v, vec![b'v'; 200]);
+    }
+    d2.close().unwrap();
+}
+
+#[test]
+fn wal_checkpoint_auto_fires_at_threshold() {
+    let dir = TempDir::new().unwrap();
+    let d = open_test(
+        dir.path(),
+        Some(Options {
+            // Big memtable: no memtable-driven flush or drain truncation can
+            // fire, so the only truncation path is the size-threshold
+            // checkpoint itself.
+            memtable_size: 8 << 20,
+            wal_checkpoint_bytes: 96 << 10,
+            wal_buffer_kb: 8,
+            no_sync: true,
+            ..Default::default()
+        }),
+    );
+    // ~1.4 MB of writes at a 96 KiB threshold: the flush thread must
+    // checkpoint on its own several times, so the running estimate lands
+    // back under the threshold instead of growing with every write.
+    for i in 0..6000 {
+        d.put(
+            format!("a{:05}", i).as_bytes(),
+            vec![b'x'; 120].as_slice(),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut est = d.inner().wal_bytes_est.load(AtomOrd::Relaxed);
+    while est > 96 << 10 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        est = d.inner().wal_bytes_est.load(AtomOrd::Relaxed);
+    }
+    assert!(
+        est <= 96 << 10,
+        "auto checkpoint never fired: wal est {}",
+        est
+    );
+    assert!(!sst_files(dir.path()).is_empty());
+    for i in 0..6000 {
+        let v = d.get(format!("a{:05}", i).as_bytes()).unwrap();
+        assert_eq!(v, vec![b'x'; 120]);
+    }
+    d.close().unwrap();
+
+    let d2 = open_test(dir.path(), None);
+    for i in 0..6000 {
+        let v = d2.get(format!("a{:05}", i).as_bytes()).unwrap();
+        assert_eq!(v, vec![b'x'; 120]);
+    }
+    d2.close().unwrap();
+}

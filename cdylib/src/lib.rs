@@ -77,6 +77,14 @@ pub extern "C" fn fz_free(ptr: *mut u8, len: usize) {
 }
 
 #[no_mangle]
+pub extern "C" fn fz_flush(db: *mut DB) -> i32 {
+    // Runtime WAL checkpoint: flush every memtable to SSTs, then truncate
+    // wal.log to zero, no restart needed.
+    let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*db).flush() }));
+    match r { Ok(Ok(())) => 0, Ok(Err(_)) => -2, Err(_) => -3 }
+}
+
+#[no_mangle]
 pub extern "C" fn fz_close(db: *mut DB) -> i32 {
     let r = catch_unwind(AssertUnwindSafe(|| unsafe { (*db).close() }));
     match r { Ok(Ok(())) => 0, Ok(Err(_)) => -2, Err(_) => -3 }

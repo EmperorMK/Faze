@@ -56,6 +56,10 @@ pub struct Options {
     pub stream_max_age: Option<Duration>,
     pub memory_limit_bytes: i64,
     pub value_log_threshold: i64,
+    /// WAL auto-checkpoint threshold in bytes. When wal.log passes this size the
+    /// engine flushes every memtable to SSTs and truncates the WAL to zero
+    /// without a restart. 0 uses the default (32 MiB); negative disables it.
+    pub wal_checkpoint_bytes: i64,
 }
 
 impl Default for Options {
@@ -84,6 +88,7 @@ impl Default for Options {
             stream_max_age: Some(Duration::ZERO),
             memory_limit_bytes: 0,
             value_log_threshold: 0,
+            wal_checkpoint_bytes: 0,
         }
     }
 }
@@ -130,6 +135,9 @@ impl Options {
         }
         if self.value_log_threshold == 0 {
             self.value_log_threshold = 4 << 20;
+        }
+        if self.wal_checkpoint_bytes == 0 {
+            self.wal_checkpoint_bytes = 32 << 20;
         }
         if self.max_batch_entries == 0 {
             self.max_batch_entries = 10000;
@@ -319,6 +327,16 @@ pub(crate) struct DbInner {
     pub(crate) stream_seen: AtomicBool,
     pub(crate) vlog: Option<Arc<ValueLog>>,
     pub(crate) flush_mu: Mutex<()>,
+
+    /// Write barrier for WAL truncation: writers hold the read guard across
+    /// (WAL append, memtable insert); a checkpoint takes the write guard, so a
+    /// truncation can never drop a record that has not landed in a memtable.
+    pub(crate) ckpt_mu: RwLock<()>,
+    pub(crate) ckpt_wanted: AtomicBool,
+    /// Lock-free running estimate of wal.log's size, fed by the write path and
+    /// reset after a truncation. The flush thread consults it to fire
+    /// checkpoints without a mutex hit per write.
+    pub(crate) wal_bytes_est: AtomicI64,
 
     pub(crate) flush_sig: Signal,
     pub(crate) compact_sig: Signal,
@@ -608,6 +626,9 @@ impl DB {
             stream_seen: AtomicBool::new(streams_before_open),
             vlog: vlog_opt,
             flush_mu: Mutex::new(()),
+            ckpt_mu: RwLock::new(()),
+            ckpt_wanted: AtomicBool::new(false),
+            wal_bytes_est: AtomicI64::new(0),
             flush_sig: Signal::new(),
             compact_sig: Signal::new(),
             sweep_sig: Signal::new(),
@@ -664,6 +685,13 @@ impl DB {
 
     pub fn recover(&self) -> Result<()> {
         self.handle.inner.recover()
+    }
+
+    /// Flush every memtable to SSTs and truncate the WAL to zero without a
+    /// restart (a runtime checkpoint). Safe to call at any time; concurrent
+    /// writes park for the duration.
+    pub fn flush(&self) -> Result<()> {
+        self.handle.inner.checkpoint()
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {

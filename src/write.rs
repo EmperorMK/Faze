@@ -57,16 +57,24 @@ impl DbInner {
             }
         };
 
-        {
-            let w_opt = self.wal.read();
-            let w = w_opt.as_ref().ok_or(FazeError::Closed)?;
-            w.append(RecordRef {
-                seq,
-                entries: std::slice::from_ref(&rec_entry),
-            })?;
-        }
-
         let (rotated, backlog) = {
+            // Hold the checkpoint barrier across (WAL append, memtable insert):
+            // a WAL truncation may never drop a record that has not landed in a
+            // memtable yet.
+            let _bar = self.ckpt_mu.read();
+            {
+                let w_opt = self.wal.read();
+                let w = w_opt.as_ref().ok_or(FazeError::Closed)?;
+                w.append(RecordRef {
+                    seq,
+                    entries: std::slice::from_ref(&rec_entry),
+                })?;
+                self.wal_bytes_est.fetch_add(
+                    (12 + 17 + rec_entry.key.len() + rec_entry.value.len()) as i64,
+                    AtomOrd::Relaxed,
+                );
+            }
+
             let mut st = self.mu.write();
             st.mem.put(
                 rec_entry.key,
@@ -101,6 +109,7 @@ impl DbInner {
             }
             self.maybe_compact();
         }
+        self.maybe_signal_checkpoint();
         Ok(())
     }
 
@@ -130,15 +139,22 @@ impl DbInner {
             }
         }
         let refs: Vec<EntryRef<'_>> = entries.iter().map(|e| e.as_ref()).collect();
-        {
-            let w_opt = self.wal.read();
-            let w = w_opt.as_ref().ok_or(FazeError::Closed)?;
-            w.append(RecordRef {
-                seq,
-                entries: &refs,
-            })?;
-        }
         let (rotated, backlog) = {
+            // Checkpoint barrier: see commit_single.
+            let _bar = self.ckpt_mu.read();
+            {
+                let w_opt = self.wal.read();
+                let w = w_opt.as_ref().ok_or(FazeError::Closed)?;
+                w.append(RecordRef {
+                    seq,
+                    entries: &refs,
+                })?;
+                let plen: usize =
+                    12 + refs.iter().map(|e| 17 + e.key.len() + e.value.len()).sum::<usize>();
+                self.wal_bytes_est
+                    .fetch_add(plen as i64, AtomOrd::Relaxed);
+            }
+
             let mut st = self.mu.write();
             for e in &entries {
                 st.mem.put(&e.key, &e.value, e.seq, e.kind, e.write_time);
@@ -169,6 +185,7 @@ impl DbInner {
             }
             self.maybe_compact();
         }
+        self.maybe_signal_checkpoint();
         Ok(())
     }
 
@@ -222,14 +239,95 @@ impl DbInner {
             };
 
             if !pending {
-                let w_opt = self.wal.read();
-                if let Some(ref w) = *w_opt {
-                    if let Err(e) = w.truncate_empty() {
-                        eprintln!("faze: wal truncate: {}", e);
+                // Same rule as the checkpoint barrier: a WAL truncation may
+                // never drop a record that has not landed in a memtable yet.
+                // Between the pending check above and this call a commit can
+                // append a new record, so only truncate when no writer holds
+                // the barrier; otherwise the next drain retries.
+                if self.ckpt_mu.try_write().is_some() {
+                    self.wal_bytes_est.store(0, AtomOrd::Relaxed);
+                    let w_opt = self.wal.read();
+                    if let Some(ref w) = *w_opt {
+                        if let Err(e) = w.truncate_empty() {
+                            eprintln!("faze: wal truncate: {}", e);
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// When the WAL estimate passes the checkpoint threshold, ask the flush
+    /// thread to run a checkpoint (flush every memtable to SSTs, truncate the
+    /// WAL). Lock-free on the write path.
+    #[inline]
+    fn maybe_signal_checkpoint(&self) {
+        if self.opts.wal_checkpoint_bytes <= 0 {
+            return;
+        }
+        if self.wal_bytes_est.load(AtomOrd::Relaxed) >= self.opts.wal_checkpoint_bytes {
+            self.ckpt_wanted.store(true, AtomOrd::Release);
+            self.signal_flush();
+        }
+    }
+
+    /// Runtime WAL checkpoint: flush every memtable to SSTs, record the
+    /// manifest's vlog refs and high-water seq, then truncate wal.log to zero,
+    /// all without a restart. While it runs, writers park on the checkpoint
+    /// barrier, so once the last SST lands every WAL record is durable in an
+    /// SST and the WAL can be dropped safely. Fired by the flush thread when
+    /// the WAL passes opts.wal_checkpoint_bytes and directly through Db::flush.
+    pub fn checkpoint(self: &Arc<Self>) -> Result<()> {
+        let w_opt = self.wal.read();
+        let Some(_w) = w_opt.as_ref() else {
+            return Ok(());
+        };
+        let _bar = self.ckpt_mu.write();
+        let _fm = self.flush_mu.lock();
+        loop {
+            let (oldest, name) = {
+                let mut st = self.mu.write();
+                if st.mem.size_bytes() > 0 {
+                    let full = std::mem::replace(&mut st.mem, Arc::new(Memtable::new()));
+                    st.imms.insert(0, full);
+                    st.mem_vlog_ref = 0;
+                }
+                match st.imms.last().cloned() {
+                    Some(oldest) => {
+                        if oldest.is_empty() {
+                            st.imms.pop();
+                            continue;
+                        }
+                        (Some(oldest), self.next_file_id())
+                    }
+                    None => (None, String::new()),
+                }
+            };
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.write_sst(&name, &oldest)?;
+            {
+                let mut st = self.mu.write();
+                if let Some(pos) = st.imms.iter().position(|m| Arc::ptr_eq(m, &oldest)) {
+                    st.imms.remove(pos);
+                }
+                st.levels[0].insert(0, name.clone());
+                self.save_manifest_locked(&mut st)?;
+            }
+        }
+        {
+            let mut st = self.mu.write();
+            self.save_manifest_locked(&mut st)?;
+        }
+        // Everything is durable in SSTs and the manifest is written: drop the
+        // WAL. Writers were parked for the whole span above, so no record can
+        // sit in the WAL without a memtable copy behind it.
+        if let Some(ref w) = *w_opt {
+            w.truncate_empty()?;
+        }
+        self.wal_bytes_est.store(0, AtomOrd::Relaxed);
+        Ok(())
     }
 
     pub(crate) fn write_sst(self: &Arc<Self>, name: &str, m: &Memtable) -> Result<()> {
@@ -300,6 +398,11 @@ impl DbInner {
             }
             self.flush_oldest();
             self.maybe_compact();
+            if self.ckpt_wanted.swap(false, AtomOrd::AcqRel) {
+                if let Err(e) = self.checkpoint() {
+                    eprintln!("faze: wal checkpoint: {}", e);
+                }
+            }
         }
     }
 
