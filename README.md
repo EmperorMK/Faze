@@ -61,3 +61,19 @@ fn main() -> faze::Result<()> {
 ## Performance
 
 Faze-rust outperforms or matches the original Go implementation across all LSM workloads, achieving sub-microsecond point gets and fast leveled compactions with zero cache flooding.
+
+### Faze vs DragonflyDB 2.1
+
+Head-to-head on a single-core test container: 5,000,000 keys x 100-byte values (~550 MB dataset), two rounds per engine. Faze was driven in-process through its C API; DragonflyDB ran as a local server (`--proactor_threads=1`) accessed over RESP with a pipeline depth of 64.
+
+| Metric | Faze | DragonflyDB 2.1 |
+|---|---|---|
+| Bulk load | 438-446k ops/s (11.2 s) | 140-145k ops/s (35 s) |
+| Memory after load | 151 MB RSS, data on disk | 701 MB RSS, all in RAM |
+| Random get (5M keys) | 34-35k ops/s, p50 ~25 us | 124-128k ops/s (pipelined) |
+| Full key walk x3 | 3.7-4.3 s per walk | 2.6-2.8 s per walk (SCAN) |
+| Durable put | 3.8-4.0 ms, fsync per write | n/a, journal fsynced in background |
+
+Faze loads about 3x faster on 4.6x less memory. It is a disk-backed engine: the dataset lives in SSTables on disk (621 MB) and the engine keeps a small in-RAM footprint. DragonflyDB holds the whole dataset in RAM, which is where its memory figure comes from.
+
+DragonflyDB's pipelined reads are faster: it batches concurrent requests over the network, while faze's API is one synchronous call at a time, and its SCAN walk is slightly quicker. DragonflyDB's unpipelined read latency is dominated by the test host's loopback round trip and is not comparable to faze's in-process call latency. Durable writes are not compared: faze fsyncs every durable put, while DragonflyDB batches journal fsyncs in the background.
