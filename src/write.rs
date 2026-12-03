@@ -23,11 +23,6 @@ impl DbInner {
         } else {
             write_time
         };
-        if kind == KIND_TOMB {
-            self.tomb_count.fetch_add(1, AtomOrd::Relaxed);
-            self.tomb_bytes
-                .fetch_add((key.len() + value.len()) as i64, AtomOrd::Relaxed);
-        }
         let vptr_buf;
         let mut separated_ptr: Option<VLogPtr> = None;
         let rec_entry = if kind != KIND_TOMB
@@ -119,11 +114,6 @@ impl DbInner {
         for e in &mut entries {
             if e.write_time == 0 {
                 e.write_time = now;
-            }
-            if e.kind == KIND_TOMB {
-                self.tomb_count.fetch_add(1, AtomOrd::Relaxed);
-                self.tomb_bytes
-                    .fetch_add((e.key.len() + e.value.len()) as i64, AtomOrd::Relaxed);
             }
             if !e.is_tomb()
                 && self.vlog.is_some()

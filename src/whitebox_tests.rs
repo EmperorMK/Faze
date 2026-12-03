@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use crate::EncryptionConfig;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::sync::atomic::Ordering as AtomOrd;
@@ -724,4 +726,303 @@ fn wal_checkpoint_auto_fires_at_threshold() {
         assert_eq!(v, vec![b'x'; 120]);
     }
     d2.close().unwrap();
+}
+
+#[test]
+fn test_repro_big_session_values_vanish() {
+    let dir = TempDir::new().unwrap();
+    let mk = || Options {
+        value_log_threshold: 4096, // 4 KB so 256 KB values go to the vlog
+        memtable_size: 256 * 1024,
+        no_sync: true,
+        ..Default::default()
+    };
+    let big = |b: u8| vec![b; 256 * 1024];
+    let keys: Vec<String> = (0..6).map(|i| format!("sess\x00s{}", i)).collect();
+
+    // Phase A: seed sessions like the harness does, checkpoint, restart.
+    {
+        let d = open_test(dir.path(), Some(mk()));
+        for k in &keys {
+            d.put(k.as_bytes(), &big(b'A')).unwrap();
+        }
+        d.flush().unwrap();
+        d.close().unwrap();
+    }
+
+    // Phase B: repeated saves of the same keys (every-turn session saves),
+    // runtime checkpoints, deletes of some keys, compactions.
+    {
+        let d = open_test(dir.path(), Some(mk()));
+        for round in 0..30u32 {
+            for (i, k) in keys.iter().enumerate() {
+                let b = if i == 0 { b'B' } else { b'C' };
+                d.put(k.as_bytes(), &big(b)).unwrap();
+            }
+            // churn: extra keys that later get deleted (like old sessions)
+            let churn = format!("churn\x00{}", round);
+            d.put(churn.as_bytes(), &big(b'D')).unwrap();
+            if round % 3 == 2 {
+                d.delete(churn.as_bytes()).unwrap();
+            }
+            d.flush().unwrap();
+            if round % 7 == 6 {
+                d.compact_full();
+            }
+            if round % 5 == 4 {
+                let s = d.stats();
+                println!("round {}: vlog_files={} vlog_bytes={}", round, s.vlog_files, s.vlog_bytes);
+            }
+        }
+        d.compact_full();
+        for k in &keys {
+            match d.get(k.as_bytes()) {
+                Ok(v) => println!("  {} OK len={}", k, v.len()),
+                Err(e) => println!("  {} LOST: {:?}", k, e),
+            }
+        }
+        let s = d.stats();
+        println!("final: vlog_files={} vlog_bytes={}", s.vlog_files, s.vlog_bytes);
+        d.close().unwrap();
+    }
+}
+
+#[test]
+fn test_repro_v2_rollover_restarts() {
+    let dir = TempDir::new().unwrap();
+    let mk = || Options {
+        value_log_threshold: 4096,
+        memtable_size: 1024 * 1024,
+        no_sync: true,
+        ..Default::default()
+    };
+    let big = |b: u8| vec![b; 128 * 1024];
+    let keys: Vec<String> = (0..6).map(|i| format!("sess\x00s{}", i)).collect();
+
+    // seed
+    {
+        let d = open_test(dir.path(), Some(mk()));
+        for k in &keys { d.put(k.as_bytes(), &big(b'A')).unwrap(); }
+        d.flush().unwrap();
+        d.close().unwrap();
+    }
+
+    for round in 0..40u32 {
+        let d = open_test(dir.path(), Some(mk())); // restart every round, like deploys
+        // verify
+        for (i, k) in keys.iter().enumerate() {
+            if let Err(e) = d.get(k.as_bytes()) {
+                println!("ROUND {}: sess{} LOST: {:?}", round, i, e);
+                let s = d.stats();
+                println!("  stats: vlog_files={} vlog_bytes={}", s.vlog_files, s.vlog_bytes);
+                panic!("reproduced at round {}", round);
+            }
+        }
+        // re-save every session (a new version per round, like every-turn saves)
+        for (i, k) in keys.iter().enumerate() {
+            let b = if i == 0 { b'B' } else { b'C' };
+            d.put(k.as_bytes(), &big(b)).unwrap();
+        }
+        // churn: sessions that come and go
+        for j in 0..30 {
+            let k = format!("tmp\x00{}\x00{}", round, j);
+            d.put(k.as_bytes(), &big(b'D')).unwrap();
+            if j % 2 == 0 { d.delete(k.as_bytes()).unwrap(); }
+        }
+        d.flush().unwrap();
+        if round % 5 == 4 { d.compact_full(); }
+        d.close().unwrap();
+    }
+    println!("no loss in 40 rounds");
+}
+
+#[test]
+fn test_repro_v3_crash_sim() {
+    let dir = TempDir::new().unwrap();
+    let mk = || Options {
+        value_log_threshold: 4096,
+        memtable_size: 1024 * 1024,
+        no_sync: true,
+        ..Default::default()
+    };
+    // values GROW each round like a chat transcript does
+    let big = |b: u8, n: usize| vec![b; n];
+    let keys: Vec<String> = (0..6).map(|i| format!("sess\x00s{}", i)).collect();
+
+    {
+        let d = open_test(dir.path(), Some(mk()));
+        for k in &keys { d.put(k.as_bytes(), &big(b'A', 128 * 1024)).unwrap(); }
+        d.flush().unwrap();
+        std::mem::forget(d); // crash instead of close
+    }
+
+    for round in 0..60u32 {
+        let d = open_test(dir.path(), Some(mk()));
+        for (i, k) in keys.iter().enumerate() {
+            if let Err(e) = d.get(k.as_bytes()) {
+                println!("ROUND {}: sess{} LOST: {:?}", round, i, e);
+                let s = d.stats();
+                println!("  stats: vlog_files={} vlog_bytes={}", s.vlog_files, s.vlog_bytes);
+                panic!("reproduced at round {}", round);
+            }
+        }
+        let n = 128 * 1024usize + round as usize * 4096;
+        for (i, k) in keys.iter().enumerate() {
+            let b = if i == 0 { b'B' } else { b'C' };
+            d.put(k.as_bytes(), &big(b, n)).unwrap();
+        }
+        for j in 0..20 {
+            let k = format!("tmp\x00{}\x00{}", round, j);
+            d.put(k.as_bytes(), &big(b'D', n)).unwrap();
+            if j % 2 == 0 { d.delete(k.as_bytes()).unwrap(); }
+        }
+        d.flush().unwrap();
+        if round % 5 == 4 { d.compact_full(); }
+        if round % 10 == 9 {
+            let s = d.stats();
+            println!("round {}: vlog_files={} vlog_bytes={}", round, s.vlog_files, s.vlog_bytes);
+            std::mem::forget(d); // crash
+        } else {
+            d.close().unwrap();
+        }
+    }
+    println!("no loss in 60 rounds");
+}
+
+#[test]
+fn test_session_rewrite_storm_survives_checkpoints_restarts_and_gc() {
+    let dir = TempDir::new().unwrap();
+    let mk = || Options {
+        value_log_threshold: 64 * 1024,
+        memtable_size: 256 * 1024,
+        wal_checkpoint_bytes: 2 << 20,
+        sst_max_size: 256 * 1024,
+        l0_trigger: 2,
+        no_sync: true,
+        ..Default::default()
+    };
+    let keys: Vec<String> = (0..12).map(|i| format!("sess:{:03}", i)).collect();
+    let mut d = open_test(dir.path(), Some(mk()));
+    let mut expected: Vec<(u8, usize)> = vec![(0, 0); 12];
+    let mut restarts = 0;
+    for round in 0..400u32 {
+        for i in 0..12 {
+            let n = 96 * 1024 + ((round as usize + i) % 9) * 8192;
+            let v = vec![b'a' + (round % 26) as u8; n];
+            d.put(keys[i].as_bytes(), &v).unwrap();
+            expected[i] = (b'a' + (round % 26) as u8, n);
+        }
+        if round % 40 == 39 {
+            for i in 0..12 {
+                let got = d.get(keys[i].as_bytes()).unwrap();
+                let (c, n) = expected[i];
+                assert_eq!(got.len(), n, "round {} key {}", round, i);
+                assert!(got.iter().all(|&b| b == c), "round {} key {} content", round, i);
+            }
+        }
+        if round % 133 == 132 {
+            d.close().unwrap();
+            d = open_test(dir.path(), Some(mk()));
+            restarts += 1;
+        }
+    }
+    for round in 400..600u32 {
+        for i in 0..12 {
+            let n = 96 * 1024 + ((round as usize + i) % 9) * 8192;
+            let v = vec![b'b'; n];
+            d.put(keys[i].as_bytes(), &v).unwrap();
+        }
+    }
+    for i in 0..12 {
+        let got = d.get(keys[i].as_bytes()).unwrap();
+        assert!(got.iter().all(|&b| b == b'b'), "final key {} len {}", i, got.len());
+    }
+    eprintln!("storm ok, restarts={}", restarts);
+    d.close().unwrap();
+}
+
+#[test]
+fn test_multi_version_single_batch_keeps_newest_and_accounts() {
+    let dir = TempDir::new().unwrap();
+    let d = open_test(
+        dir.path(),
+        Some(Options {
+            value_log_threshold: 64 * 1024,
+            memtable_size: 16 << 20, // one batch holds every version
+            wal_checkpoint_bytes: 64 << 20,
+            no_sync: true,
+            ..Default::default()
+        }),
+    );
+    for r in 0..20u32 {
+        let v = vec![b'a' + r as u8; 100 * 1024];
+        d.put(b"sess:big", &v).unwrap();
+    }
+    let got = d.get(b"sess:big").unwrap();
+    assert_eq!(got.len(), 100 * 1024, "pre-flush len");
+    assert!(got.iter().all(|&b| b == b'a' + 19), "pre-flush content");
+    d.flush().unwrap();
+    let got = d.get(b"sess:big").unwrap();
+    assert_eq!(got.len(), 100 * 1024, "post-flush len");
+    assert!(got.iter().all(|&b| b == b'a' + 19), "post-flush content");
+    for r in 20..40u32 {
+        let v = vec![b'a' + r as u8; 100 * 1024];
+        d.put(b"sess:big", &v).unwrap();
+    }
+    d.compact_full();
+    let got = d.get(b"sess:big").unwrap();
+    assert_eq!(got.len(), 100 * 1024, "post-compact len");
+    assert!(got.iter().all(|&b| b == b'a' + 39), "post-compact content");
+    d.close().unwrap();
+}
+
+#[test]
+fn test_live_config_encrypted_mixed_inline_vlog_storm() {
+    let dir = TempDir::new().unwrap();
+    let opts = Options {
+        encryption: Some(Arc::new(
+            EncryptionConfig::new(b"live-config-storm-key-0000000000").unwrap(),
+        )),
+        ..Default::default()
+    };
+    let d = open_test(dir.path(), Some(opts));
+    let mut expect: HashMap<Vec<u8>, u8> = HashMap::new();
+    // 12 keys: 10 inline (~100 KiB < 4 MiB threshold), 2 vlog (~8 MiB).
+    for round in 0..120u32 {
+        for k in 0..12u32 {
+            let key = format!("sess:{:03}", k).into_bytes();
+            let size = if k < 10 { 100 * 1024 } else { 8 * 1024 * 1024 };
+            let v = vec![b'a' + (round % 26) as u8; size];
+            d.put(&key, &v).unwrap();
+            expect.insert(key, b'a' + (round % 26) as u8);
+        }
+        if round % 40 == 39 {
+            for (k, c) in &expect {
+                let got = d.get(k).unwrap();
+                assert_eq!(got.len(), if k.ends_with(b"010") || k.ends_with(b"011") { 8 * 1024 * 1024 } else { 100 * 1024 }, "len {}", String::from_utf8_lossy(k));
+                assert!(got.iter().all(|&b| b == *c), "content {}", String::from_utf8_lossy(k));
+            }
+            d.compact_full();
+        }
+    }
+    d.close().unwrap();
+}
+
+#[test]
+fn stats_counts_tombstones_left_behind_by_a_previous_process() {
+    let dir = TempDir::new().unwrap();
+    {
+        let d = open_test(dir.path(), None);
+        for i in 0..5 {
+            d.put(format!("dstat\x00k{}", i).as_bytes(), b"v").unwrap();
+        }
+        d.delete(b"dstat\x00k0").unwrap();
+        d.delete(b"dstat\x00k1").unwrap();
+        d.close().unwrap();
+    }
+    // A fresh process must see what the last one left behind.
+    let d = open_test(dir.path(), None);
+    assert_eq!(d.stats().tombstones, 2);
+    assert_eq!(d.stats().tombstone_bytes, 16);
+    d.close().unwrap();
 }

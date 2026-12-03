@@ -321,8 +321,6 @@ pub(crate) struct DbInner {
     pub(crate) file_id: AtomicU64,
     pub(crate) snap_mu: Mutex<Vec<(u64, u64)>>,
     pub(crate) next_snap_id: AtomicU64,
-    pub(crate) tomb_count: AtomicI64,
-    pub(crate) tomb_bytes: AtomicI64,
 
     pub(crate) stream_seen: AtomicBool,
     pub(crate) vlog: Option<Arc<ValueLog>>,
@@ -621,8 +619,6 @@ impl DB {
             file_id: AtomicU64::new(next_fid),
             snap_mu: Mutex::new(Vec::new()),
             next_snap_id: AtomicU64::new(1),
-            tomb_count: AtomicI64::new(0),
-            tomb_bytes: AtomicI64::new(0),
             stream_seen: AtomicBool::new(streams_before_open),
             vlog: vlog_opt,
             flush_mu: Mutex::new(()),
@@ -1393,8 +1389,8 @@ impl DbInner {
             visible_seq: self.visible_seq.load(AtomOrd::Acquire),
             l0_files: st.levels[0].len(),
             oldest_snapshot_seq: self.min_active_seq(),
-            tombstones: self.tomb_count.load(AtomOrd::Relaxed),
-            tombstone_bytes: self.tomb_bytes.load(AtomOrd::Relaxed),
+            tombstones: 0,
+            tombstone_bytes: 0,
             ..Default::default()
         };
         if let Some(ref vl) = self.vlog {
@@ -1425,6 +1421,43 @@ impl DbInner {
             }
             s.levels.push(ls);
         }
+        // Tombstones are counted from the store itself, not from a
+        // process-local counter: a freshly opened database used to report
+        // tombstones=0 no matter how many delete markers its files held,
+        // which hid real deletes from operators. The memtable is scanned
+        // under the state lock; SST files are immutable, so they are
+        // scanned after the lock is released, and a file that compaction
+        // removes mid-scan simply fails to open and is skipped.
+        let files: Vec<String> = st.levels.iter().flatten().cloned().collect();
+        let mut tomb_bytes: i64 = 0;
+        let mut mit = st.mem.iter();
+        while mit.advance() {
+            let e = mit.entry();
+            if e.kind == KIND_TOMB {
+                s.tombstones += 1;
+                tomb_bytes += (e.key.len() + e.value.len()) as i64;
+            }
+        }
+        drop(st);
+        for name in files {
+            let r = match crate::sst::Reader::open(
+                &self.opts.dir.join(&name),
+                self.opts.encryption.as_deref(),
+                0,
+            ) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let mut it = r.iter_uncached();
+            while it.next_with(&r) {
+                let e = it.entry();
+                if e.kind == KIND_TOMB {
+                    s.tombstones += 1;
+                    tomb_bytes += (e.key.len() + e.value.len()) as i64;
+                }
+            }
+        }
+        s.tombstone_bytes = tomb_bytes;
         s
     }
 

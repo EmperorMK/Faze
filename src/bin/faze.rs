@@ -51,6 +51,7 @@ fn usage() -> ! {
   faze --dir DIR scan START END
   faze --dir DIR stats
   faze --dir DIR verify             check manifest, ssts, wal and vlog extents
+  faze --dir DIR audit              audit vlog live accounting vs real pointer entries
   faze --dir DIR repair             clamp the manifest's vlog_live to the files' real sizes
   faze --dir DIR compact --full   compact every level down to the bottom
   faze --dir DIR backup DSTDIR
@@ -337,6 +338,140 @@ fn main() {
     };
 
     match cmd {
+        "audit" => {
+            use faze::core::{VLogPtr, KIND_VPUT};
+            use faze::manifest::read_manifest;
+            use std::collections::BTreeMap;
+            let mut files: BTreeMap<u32, u64> = BTreeMap::new();
+            if let Ok(rd) = std::fs::read_dir(&flags.dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("vlog-") && name.ends_with(".log") {
+                        let fid: u32 = name
+                            .trim_start_matches("vlog-")
+                            .trim_end_matches(".log")
+                            .parse()
+                            .unwrap_or(0);
+                        let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                        files.insert(fid, sz);
+                    }
+                }
+            }
+            let m = match read_manifest(Path::new(&flags.dir), enc_cfg.as_deref()) {
+                Ok(m) => m,
+                Err(e) => fatal_err(e),
+            };
+            let mut it = d.new_key_iterator(None, None);
+            let mut live: std::collections::HashMap<u32, (i64, usize)> = Default::default();
+            let mut dead: std::collections::HashMap<u32, (i64, usize, Vec<String>)> = Default::default();
+            let mut keys = 0usize;
+            while it.next() {
+                let e = match it.entry() {
+                    Some(e) => e,
+                    None => break,
+                };
+                keys += 1;
+                if e.kind == KIND_VPUT && e.value.len() == 16 {
+                    if let Some(p) = VLogPtr::parse(e.value) {
+                        if files.contains_key(&p.fid) {
+                            let slot = live.entry(p.fid).or_insert((0, 0));
+                            slot.0 += p.len as i64;
+                            slot.1 += 1;
+                        } else {
+                            let slot = dead.entry(p.fid).or_insert((0, 0, Vec::new()));
+                            slot.0 += p.len as i64;
+                            slot.1 += 1;
+                            if slot.2.len() < 5 {
+                                slot.2.push(String::from_utf8_lossy(e.key).into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = it.take_err() {
+                println!("audit: iterator error: {}", err);
+            }
+            println!("audit: keys={} max_seq={} levels={:?} vlog_files={}", keys, m.max_seq, m.levels.iter().map(|l| l.len()).collect::<Vec<_>>(), files.len());
+            for (fid, sz) in &files {
+                let lv = live.get(fid).cloned().unwrap_or((0, 0));
+                let mv = m.vlog_live.get(&fid.to_string()).cloned().unwrap_or(0);
+                println!(
+                    "fid={:<3} file={:<10} map={:<10} actual={:<10} ptrs={}",
+                    fid, sz, mv, lv.0, lv.1
+                );
+            }
+            for (fid, mv) in &m.vlog_live {
+                if let Ok(f) = fid.parse::<u32>() {
+                    if !files.contains_key(&f) {
+                        println!("fid={:<3} map={:<10} FILE-MISSING", f, mv);
+                    }
+                }
+            }
+            let mut dead_bytes = 0i64;
+            let mut dead_ptrs = 0usize;
+            for (fid, (bytes, n, sample)) in &dead {
+                dead_bytes += bytes;
+                dead_ptrs += n;
+                println!(
+                    "dead fid={:<3} ptrs={:<5} bytes={:<10} sample={:?}",
+                    fid, n, bytes, sample
+                );
+            }
+            println!("audit: dead_ptrs={} dead_bytes={}", dead_ptrs, dead_bytes);
+        }
+        "dump" => {
+            use faze::manifest::read_manifest;
+            let prefix = flags.args.get(1).map(|s| s.as_bytes().to_vec()).unwrap_or_default();
+            let limit: usize = flags.args.get(2).and_then(|s| s.parse().ok()).unwrap_or(200);
+            let m = match read_manifest(Path::new(&flags.dir), enc_cfg.as_deref()) {
+                Ok(m) => m,
+                Err(e) => fatal_err(e),
+            };
+            let mut per_kind = [0usize; 4];
+            let mut printed = 0usize;
+            let mut pref_total = 0usize;
+            for (li, level) in m.levels.iter().enumerate() {
+                for name in level {
+                    let path = Path::new(&flags.dir).join(name);
+                    let r = match faze::sst::Reader::open(&path, enc_cfg.as_deref(), 0) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            println!("open {} err {}", name, e);
+                            continue;
+                        }
+                    };
+                    let mut it = r.iter_uncached();
+                    let mut fcnt = [0usize; 4];
+                    while it.next_with(&r) {
+                        let e = it.entry();
+                        let k = e.kind as usize & 3;
+                        fcnt[k] += 1;
+                        per_kind[k] += 1;
+                        if e.key.starts_with(&prefix) {
+                            pref_total += 1;
+                            if printed < limit {
+                                println!(
+                                    "L{} {} k={} kind={} seq={} wt={} vlen={}",
+                                    li,
+                                    name,
+                                    String::from_utf8_lossy(&e.key),
+                                    e.kind,
+                                    e.seq,
+                                    e.write_time,
+                                    e.value.len()
+                                );
+                                printed += 1;
+                            }
+                        }
+                    }
+                    println!("file {} kinds p={} t={} v={}", name, fcnt[1], fcnt[2], fcnt[3]);
+                }
+            }
+            println!(
+                "dump: prefix_entries={} printed={} kinds p={} t={} v={}",
+                pref_total, printed, per_kind[1], per_kind[2], per_kind[3]
+            );
+        }
         "put" => {
             need(&flags.args, 3);
             if let Err(e) = d.put(flags.args[1].as_bytes(), flags.args[2].as_bytes()) {

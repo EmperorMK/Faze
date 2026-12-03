@@ -265,9 +265,6 @@ impl DbInner {
                 drop_rest = false;
                 prev_seq = e.seq;
                 if bottom && e.is_tomb() {
-                    self.tomb_count.fetch_sub(1, AtomOrd::Relaxed);
-                    self.tomb_bytes
-                        .fetch_sub((e.key.len() + e.value.len()) as i64, AtomOrd::Relaxed);
                     self.drop_vlog_ref_entry(e.kind, e.value);
                     drop_rest = true;
                     continue;
@@ -280,9 +277,6 @@ impl DbInner {
             } else {
                 if drop_rest || prev_seq <= min_snap {
                     if e.is_tomb() {
-                        self.tomb_count.fetch_sub(1, AtomOrd::Relaxed);
-                        self.tomb_bytes
-                            .fetch_sub((e.key.len() + e.value.len()) as i64, AtomOrd::Relaxed);
                     }
                     self.drop_vlog_ref_entry(e.kind, e.value);
                     drop_rest = true;
