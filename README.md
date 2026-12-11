@@ -1,23 +1,66 @@
 # Faze
 
-<p align="center"><img src="faze-wordmark.jpg" alt="Faze" width="520"></p>
+<p align="center">
+  <img src="faze-wordmark.jpg" alt="Faze" width="520">
+</p>
 
-A fast, disk-backed LSM key/value engine in Rust. Crash-safe writes, honest errors, optional encryption at rest, and drop-in Redis, MCP, and C interfaces.
+<p align="center">
+  A fast, disk-backed LSM key/value engine in Rust.<br>
+  Crash-safe writes, honest errors, optional encryption at rest, and drop-in Redis, MCP, and C interfaces.
+</p>
+
+---
+
+## Contents
+
+- [Architecture & Features](#architecture--features)
+- [Installation & Building](#installation--building)
+- [Rust Library Usage](#rust-library-usage)
+- [Tuning profiles](#tuning-profiles)
+- [Encryption at rest](#encryption-at-rest)
+- [CLI (`faze`)](#cli-faze)
+- [TCP server (RESP2)](#tcp-server-resp2)
+- [MCP server (`faze-mcp`)](#mcp-server-faze-mcp)
+- [C ABI (`cdylib`)](#c-abi-cdylib)
+- [Testing & Crash Verification](#testing--crash-verification)
+- [Performance](#performance)
 
 ---
 
 ## Architecture & Features
 
-- **Leveled LSM-Tree (`src/db.rs`, `src/compact.rs`, `src/sst.rs`)**: Arena skiplist memtable with background flushing and leveled compaction. SSTable v4 format (reads v1–v4) with CRC32C block checksums, double-hashed Bloom filters (10 bits/key, `k = 6`), and a shared sharded LRU block cache (`8` shards, 2 MiB default).
-- **Write-Ahead Log (`src/wal.rs`)**: WAL v4 with CRC32C frame integrity, group commit (`fdatasync` / `fsync`), optional buffered mode, runtime checkpointing (`DB::flush` / `wal_checkpoint_bytes`), and torn-tail truncation on recovery.
-- **Value Log (`src/vlog.rs`)**: WiscKey-style payload separation (`vlog-%06d.log`, 32 MiB roll size) for values `>= value_log_threshold` (4 MiB default). Reads use `preadv` and fall back to older versions if a tail frame is unreadable; unreferenced files are reclaimed after compaction.
-- **Transactions & Snapshots (`src/txn.rs`, `src/snapshot.rs`)**: Snapshot-isolated reads pinned at `visible_seq`. `Txn` buffers writes and validates read/write sets at commit, returning `FazeError::Conflict` on write-write or read-write conflicts. `Snapshot` provides point-in-time `get` and `scan`.
-- **Native Streams (`src/streams.rs`)**: Append-only turn records (`append`) paired with a mutable head (`set_head` / `head`) and automatic background retention (`stream_turns` and `stream_max_age`).
-- **Retention & Range Deletes (`src/retention.rs`)**: Prefix-scoped `RetentionRule`s (`max_age`, `keep_newest`, optional `group_fn`) enforced periodically and during compaction, plus chunked `delete_range`.
-- **Typed Query Layer (`src/query.rs`)**: Big-endian prefix-encoded schemas (`Uint64`, `Int64`, `String`, `Bytes`) compiled into point `get`, bounded prefix range seeks, or full scans with residual filters.
-- **Encryption at Rest (`src/encrypt.rs`)**: AES-256-GCM envelope encryption (`FZENCRT\x01`) across WAL, SSTs, MANIFEST, and vlog with per-file wrapped DEKs and scoped AAD.
-- **Single-Process Lock**: Exclusive `fcntl` `F_WRLCK` on `LOCK` in the data directory (`FazeError::Locked`).
-- **Interfaces**: Rust crate (`faze`), CLI (`faze`), RESP2 TCP server (`faze-server`), MCP stdio server (`faze-mcp`), and C shared library (`cdylib`).
+- **Leveled LSM-Tree** (`src/db.rs`, `src/compact.rs`, `src/sst.rs`)
+  - Arena skiplist memtable with background flushing and leveled compaction.
+  - SSTable v4 format (backward-compatible reads for v1–v4) with CRC32C block checksums, double-hashed Bloom filters (10 bits/key, `k = 6`), and a shared 8-shard LRU block cache.
+
+- **Write-Ahead Log** (`src/wal.rs`)
+  - WAL v4 with CRC32C frame integrity, group commit (`fdatasync` / `fsync`), and optional buffered appends.
+  - Supports runtime checkpointing (`DB::flush` / `wal_checkpoint_bytes`) and automatic torn-tail truncation during recovery.
+
+- **Value Log** (`src/vlog.rs`)
+  - WiscKey-style payload separation (`vlog-%06d.log`, 32 MiB roll size) for values at or above `value_log_threshold`.
+  - Uses `preadv` reads, falls back to older key versions if a vlog tail is unreadable, and reclaims unreferenced log files after compaction.
+
+- **Transactions & Snapshots** (`src/txn.rs`, `src/snapshot.rs`)
+  - Snapshot-isolated reads pinned at `visible_seq`.
+  - `Txn` buffers writes and validates read/write sets on `commit()`, returning `FazeError::Conflict` on write-write or read-write conflicts.
+  - `Snapshot` exposes point-in-time `get` and `scan`.
+
+- **Native Streams** (`src/streams.rs`)
+  - Append-only turn records paired with a mutable head record and automatic background retention (`stream_turns` and `stream_max_age`).
+
+- **Retention & Range Deletes** (`src/retention.rs`)
+  - Prefix-scoped `RetentionRule` policies (`max_age`, `keep_newest`, optional `group_fn`) enforced by a background sweeper and during compaction.
+  - Chunked `delete_range` for bounded-memory range tombstoning.
+
+- **Typed Query Layer** (`src/query.rs`)
+  - Big-endian prefix-encoded schemas (`Uint64`, `Int64`, `String`, `Bytes`) compiled into exact point `get`s, bounded prefix seeks, or full scans with residual filters.
+
+- **Encryption at Rest** (`src/encrypt.rs`)
+  - AES-256-GCM envelope encryption (`FZENCRT\x01`) across WAL, SSTs, MANIFEST, and vlog files with per-file wrapped DEKs and scoped AAD.
+
+- **Single-Process Lock**
+  - Exclusive `fcntl` `F_WRLCK` on `LOCK` in the data directory (`FazeError::Locked`).
 
 ---
 
@@ -29,7 +72,7 @@ Requires Rust (`edition = "2021"`, stable) on Unix/Linux/macOS.
 # Build all binaries (faze, faze-server, faze-mcp, killstorm)
 cargo build --release
 
-# Run unit, integration, and crash/binary tests
+# Run unit, integration, and binary/crash tests
 cargo test --release
 
 # Run benchmarks
@@ -46,7 +89,7 @@ cd cdylib && cargo build --release
 ### Core KV, Ranges, and Lifecycle
 
 ```rust
-use faze::{DB, Options};
+use faze::{Options, DB};
 use tempfile::TempDir;
 
 fn main() -> faze::Result<()> {
@@ -72,14 +115,22 @@ fn main() -> faze::Result<()> {
 }
 ```
 
-Other `DB` methods:
-- `db.new_iterator(start, end)` / `db.new_key_iterator(start, end)`: Streaming merge iterator over `[start, end)`.
-- `db.delete_range(start, end)`: Deletes all keys in `[start, end)` in batches of `max_batch_entries`.
-- `db.compact_full()`: Synchronously compacts all levels down to the bottom level.
-- `db.recover()`: Drains in-flight writes, replays the valid WAL prefix, and truncates any corrupt tail without restarting.
-- `db.stats()`: Returns `Stats` (per-level file counts/bytes, `wal_bytes`, `memtable_bytes`, `visible_seq`, `l0_files`, `compact_pending`, `oldest_snapshot_seq`, `tombstones`, `tombstone_bytes`, `vlog_files`, `vlog_bytes`).
-- `db.backup(dst_dir)` / `DB::restore(backup_dir, db_dir, opts)`: Consistent file-level backup (preserving encryption state) and restore.
-- `faze::verify(dir, enc_cfg)` / `faze::repair(dir, enc_cfg)`: Offline integrity check of `MANIFEST`, `.sst` files (including orphans), `wal.log`, and `vlog-*.log`; `repair` clamps `MANIFEST.vlog_live` to actual file extents.
+#### Additional `DB` & Crate Operations
+
+| Method / Function | Purpose |
+|---|---|
+| `db.new_iterator(start, end)` | Streaming merge iterator over `[start, end)` |
+| `db.new_key_iterator(start, end)` | Keys-only streaming iterator over `[start, end)` |
+| `db.delete_range(start, end)` | Deletes keys in `[start, end)` in batches of `max_batch_entries` |
+| `db.compact_full()` | Synchronously compacts every level down to the bottom |
+| `db.recover()` | Drains writes, replays valid WAL prefix, and truncates corrupt tail in-process |
+| `db.stats()` | Returns `Stats` (levels, WAL/memtable bytes, `visible_seq`, tombstones, vlog) |
+| `db.backup(dst_dir)` | Creates a consistent file-level backup preserving encryption state |
+| `DB::restore(backup_dir, db_dir, opts)` | Restores a backup directory and opens it |
+| `faze::verify(dir, enc_cfg)` | Offline integrity check of `MANIFEST`, SSTs (with orphans), WAL, and vlog |
+| `faze::repair(dir, enc_cfg)` | Clamps `MANIFEST.vlog_live` to validated vlog file extents |
+
+<br>
 
 ### Transactions & Snapshots
 
@@ -88,7 +139,7 @@ Other `DB` methods:
 let txn = db.new_txn();
 let cur = txn.get(b"counter")?;
 txn.set(b"counter", b"next");
-txn.commit()?; // returns Err(FazeError::Conflict) if a concurrent writer modified read/written keys
+txn.commit()?; // returns Err(FazeError::Conflict) on concurrent read/write conflict
 
 // Point-in-time snapshot
 let snap = db.new_snapshot();
@@ -97,9 +148,11 @@ let rows = snap.scan(None, None)?;
 snap.release(); // also released automatically on Drop
 ```
 
+<br>
+
 ### Native Streams
 
-Streams store sequential turns alongside a mutable head record under the reserved key tag `0xff 0xff 'T'` (stream names containing those bytes are rejected; `faze.streams` marks directories with streams so reopens sweep automatically).
+Streams store sequential turns alongside a mutable head record under the reserved key tag `0xff 0xff 'T'`. Stream names containing those bytes are rejected, and a `faze.streams` marker file ensures reopens continue automatic sweeping.
 
 ```rust
 db.set_head(b"session:1", br#"{"step":1}"#)?;
@@ -107,9 +160,11 @@ db.append(b"session:1", b"turn-1")?;
 db.append(b"session:1", b"turn-2")?;
 
 let head = db.head(b"session:1")?;
-let latest = db.read_turns(b"session:1", 10)?; // newest n turns, chronological (0 = all)
+let latest = db.read_turns(b"session:1", 10)?; // newest n turns chronologically (0 = all)
 db.delete_stream(b"session:1")?;
 ```
+
+<br>
 
 ### Retention Rules
 
@@ -132,6 +187,8 @@ let opts = Options {
     ..Default::default()
 };
 ```
+
+<br>
 
 ### Typed Query Layer
 
@@ -157,39 +214,75 @@ let plan = compile(schema, &[
     Predicate { field: "org".into(), op: Op::Eq, value: Value::String("acme".into()) },
     Predicate { field: "id".into(), op: Op::Ge, value: Value::Uint64(10) },
 ])?;
+
 let matches = plan.run(&db)?;
 ```
 
+<br>
+
 ### Error Taxonomy
 
-`FazeError` variants (with helper methods `is_not_found()`, `is_conflict()`, etc.):
-`NotFound`, `Conflict`, `Closed`, `Locked(String)`, `Corrupt(String)`, `Format(String)`, `Encrypted(String)`, `WrongKey(String)`, `Busy`, `Io(std::io::Error)`, `Other(String)`.
+`FazeError` provides helper predicates (`is_not_found()`, `is_conflict()`, `is_closed()`, `is_locked()`, `is_corrupt()`, `is_format()`, `is_encrypted()`, `is_wrong_key()`, `is_busy()`):
+
+| Variant | Meaning |
+|---|---|
+| `NotFound` | Key does not exist or has a tombstone |
+| `Conflict` | Optimistic transaction conflicted at commit |
+| `Closed` | Operation attempted on a closed `DB` |
+| `Locked(String)` | Another process holds the directory lock |
+| `Corrupt(String)` | Checksum, framing, or format check failed |
+| `Format(String)` | On-disk format version is newer than this build |
+| `Encrypted(String)` | Database is encrypted and no key was provided |
+| `WrongKey(String)` | Provided master key failed to unwrap the file DEK |
+| `Busy` | Value log file is busy during reclamation |
+| `Io(std::io::Error)` | Underlying OS I/O error |
+| `Other(String)` | Validation or configuration error |
 
 ---
 
 ## Tuning profiles
 
-Default `Options` values (when fields are `0` / default): `memtable_size = 2 MiB`, `block_size = 4 KiB`, `l0_trigger = 4`, `level_ratio = 4`, `max_level = 5`, `sst_max_size = 16 MiB`, `block_cache_bytes = 2 MiB`, `reader_cache_bytes = 4 MiB`, `max_open_readers = 64`, `value_log_threshold = 4 MiB`, `wal_checkpoint_bytes = 32 MiB`, `stream_turns = 200`, `stream_max_age = 30 days`, `retention_interval = 5 min`, `no_sync = false`.
+### Default `Options`
 
-Apply a preset via `opts.apply_profile(Profile::...)`, `opts.apply_profile_name(name)`, or `--profile NAME`. Profiles never alter `no_sync` or durability settings.
+| Option | Default | Notes |
+|---|---|---|
+| `memtable_size` | `2 MiB` | Memtable flush threshold |
+| `block_size` | `4 KiB` | SST data block target size |
+| `l0_trigger` | `4` | L0 file count triggering compaction |
+| `level_ratio` | `4` | File-count trigger for deeper levels |
+| `max_level` | `5` | Total LSM levels (`L0`–`L4`) |
+| `sst_max_size` | `16 MiB` | Max SST file size during compaction |
+| `block_cache_bytes` | `2 MiB` | Shared sharded SST block cache |
+| `reader_cache_bytes` | `4 MiB` | Per-reader fallback cache when shared cache is disabled |
+| `max_open_readers` | `64` | Open SST reader pool cap |
+| `value_log_threshold` | `4 MiB` | Minimum value size routed to `vlog` |
+| `wal_checkpoint_bytes` | `32 MiB` | Auto-checkpoint WAL size (`< 0` disables) |
+| `stream_turns` | `200` | Max retained turns per stream |
+| `stream_max_age` | `30 days` | Max turn age (`None` disables) |
+| `retention_interval` | `5 min` | Background retention & stream sweep interval |
+| `no_sync` | `false` | Durable `fdatasync`/`fsync` per commit |
+
+### Presets
+
+Apply a preset with `opts.apply_profile(Profile::...)`, `opts.apply_profile_name(name)`, or `--profile NAME`. Profiles never modify `no_sync` or durability behavior.
 
 | Profile | `memtable_size` | `block_size` | `l0_trigger` | `level_ratio` | `sst_max_size` | `group_commit_delay` | Extra overrides |
 |---|---|---|---|---|---|---|---|
-| `balanced` | 4 MiB | 4 KiB | 4 | 4 | 16 MiB | `0` | — |
-| `hot-reads` | 16 MiB | 2 KiB | 3 | 4 | 32 MiB | `0` | — |
-| `bulk-ingest` | 32 MiB | 8 KiB | 8 | 6 | 64 MiB | `2 ms` | — |
-| `low-memory` | 1 MiB | 2 KiB | 3 | 4 | 4 MiB | `0` | `block_cache_bytes = 4 MiB`, `value_log_threshold = 512 KiB`, `memory_limit_bytes = 256 MiB`, `max_open_readers = 128` |
+| `balanced` | `4 MiB` | `4 KiB` | `4` | `4` | `16 MiB` | `0` | — |
+| `hot-reads` | `16 MiB` | `2 KiB` | `3` | `4` | `32 MiB` | `0` | — |
+| `bulk-ingest` | `32 MiB` | `8 KiB` | `8` | `6` | `64 MiB` | `2 ms` | — |
+| `low-memory` | `1 MiB` | `2 KiB` | `3` | `4` | `4 MiB` | `0` | `block_cache_bytes = 4 MiB`, `value_log_threshold = 512 KiB`, `memory_limit_bytes = 256 MiB`, `max_open_readers = 128` |
 
 ---
 
 ## Encryption at rest
 
-Enable encryption in Rust via `EncryptionConfig::new(material)` (any passphrase or raw key material `>= 8` bytes; hashed via SHA-256 to derive the master AES-256-GCM key) or pass `--keyfile FILE` / `--keyenv VAR` (defaults to `FAZE_MASTER_KEY`) to `faze`, `faze-server`, and `faze-mcp`.
+Enable encryption in Rust via `EncryptionConfig::new(material)` (passphrase or raw bytes `>= 8` bytes; hashed with SHA-256 to derive the master AES-256-GCM key), or pass `--keyfile FILE` / `--keyenv VAR` (defaults to `FAZE_MASTER_KEY`) to `faze`, `faze-server`, and `faze-mcp`.
 
-- Every newly written WAL, SST, MANIFEST, and vlog file receives a random 32-byte data encryption key (DEK) wrapped by the master key in a 76-byte `FZENCRT\x01` header.
-- Each encrypted unit binds its file scope and offset into the AEAD additional authenticated data (AAD), preventing ciphertext relocation across files or offsets.
-- Opening an encrypted database without a key fails with `FazeError::Encrypted`; opening with the wrong key fails with `FazeError::WrongKey`.
-- Opening an existing plaintext database with a key leaves old files readable in plaintext while sealing all newly written files (flushes, compactions, checkpoints, manifests). Backups preserve the encryption state of the source store.
+- **Envelope Encryption**: Every newly written WAL, SST, MANIFEST, and vlog file receives a random 32-byte data encryption key (DEK) wrapped by the master key in a 76-byte `FZENCRT\x01` header.
+- **Scoped Authentication**: Each encrypted unit binds its file scope and offset into the AEAD additional authenticated data (AAD), preventing ciphertext relocation across files or positions.
+- **Strict Key Errors**: Opening an encrypted database without a key fails with `FazeError::Encrypted`; opening with the wrong key fails with `FazeError::WrongKey`.
+- **Plaintext Migration & Backups**: Opening an existing plaintext store with a key leaves old files readable as plaintext while sealing all newly written files. Backups preserve the encryption state of the source store.
 
 ---
 
@@ -199,25 +292,37 @@ Enable encryption in Rust via `EncryptionConfig::new(material)` (any passphrase 
 faze --dir DIR [FLAGS] COMMAND [ARGS]
 ```
 
-Flags (single-dash `-flag` or double-dash `--flag`):
-- `--dir DIR`: Data directory (default `faze-data`).
-- `--nosync`: Skip `fdatasync`/`fsync` on WAL commits.
-- `--profile PRESET`: Apply `balanced`, `hot-reads`, `bulk-ingest`, or `low-memory`.
-- `--json`: Emit machine-readable JSON on `put`, `get`, `delete`, `scan`, `stats`, and `verify` (binary bytes are encoded as `*_b64` / `v_b64`).
-- `--keyfile FILE`: Read master encryption key from `FILE` (32 raw bytes or trimmed text).
-- `--keyenv VAR`: Read master encryption key from environment variable `VAR` (default `FAZE_MASTER_KEY`; pass `""` to disable env lookup).
+### Flags
 
-Commands:
-- `put KEY VALUE` / `get KEY` (exits `1` if not found) / `delete KEY`
-- `scan START END`
-- `stats`
-- `verify`: Offline integrity check of manifest, SSTs (including orphans), WAL, and vlog extents (exits `1` on failure).
-- `audit`: Scans live keys and cross-checks `MANIFEST.vlog_live` and vlog files for mismatches or dead pointers.
-- `repair`: Clamps `MANIFEST.vlog_live` to actual validated vlog file sizes.
-- `compact --full`: Compacts every level down to the bottom level.
-- `backup DSTDIR` / `restore BACKUPDIR NEWDIR`
-- `dump [PREFIX] [LIMIT]`: Inspects raw SST entries across levels.
-- `bench N` / `demo`
+Single-dash (`-flag`) and double-dash (`--flag`) forms are both accepted.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--dir DIR` | `faze-data` | Database directory |
+| `--nosync` | `false` | Skip `fdatasync`/`fsync` on WAL commits |
+| `--profile PRESET` | — | Apply `balanced`, `hot-reads`, `bulk-ingest`, or `low-memory` |
+| `--json` | `false` | Emit JSON on `put`, `get`, `delete`, `scan`, `stats`, `verify` (`*_b64` / `v_b64` for binary) |
+| `--keyfile FILE` | — | Read master key from `FILE` (32 raw bytes or trimmed text) |
+| `--keyenv VAR` | `FAZE_MASTER_KEY` | Read master key from env var `VAR` (pass `""` to disable) |
+
+### Commands
+
+| Command | Description |
+|---|---|
+| `put KEY VALUE` | Write a key/value pair |
+| `get KEY` | Fetch a key (exits `1` if not found) |
+| `delete KEY` | Delete a key |
+| `scan START END` | Scan keys in `[START, END]` |
+| `stats` | Print engine level, WAL, memtable, and tombstone stats |
+| `verify` | Offline check of `MANIFEST`, SSTs (including orphans), WAL, and vlog (exits `1` on failure) |
+| `audit` | Cross-check `MANIFEST.vlog_live` and live pointers against vlog files on disk |
+| `repair` | Clamp `MANIFEST.vlog_live` to validated vlog file sizes |
+| `compact --full` | Compact all levels down to the bottom level |
+| `backup DSTDIR` | Write a consistent backup to `DSTDIR` |
+| `restore BACKUPDIR NEWDIR` | Restore a backup into `NEWDIR` and spot-check keys |
+| `dump [PREFIX] [LIMIT]` | Inspect raw SST entries across levels (default limit `200`) |
+| `bench N` | Run quick write, random read, and scan benchmark for `N` keys |
+| `demo` | Populate sample keys and run a scan + transaction demo |
 
 ---
 
@@ -226,48 +331,71 @@ Commands:
 `faze-server` exposes a RESP2-compatible TCP endpoint usable with `redis-cli` and standard Redis clients:
 
 ```bash
-faze-server --dir DIR [--addr 127.0.0.1:6379] [--nosync] [--password PASS] \
-            [--profile PRESET] [--keyfile FILE] [--keyenv FAZE_MASTER_KEY]
+faze-server --dir DIR \
+  [--addr 127.0.0.1:6379] \
+  [--nosync] \
+  [--password PASS] \
+  [--profile PRESET] \
+  [--keyfile FILE] \
+  [--keyenv FAZE_MASTER_KEY]
 ```
 
-Supported command subset (25 commands):
-- **Connection & Server**: `PING [msg]`, `ECHO msg`, `QUIT`, `RESET`, `SELECT 0`, `HELLO [2]`, `AUTH [user] pass`, `CLIENT` (`ID`, `SETNAME`, `GETNAME`, `INFO`, `SETINFO`, `NO-EVICT`, `NO-TOUCH`, `UNPAUSE`, `LIST`), `CONFIG` (`GET`, `SET`, `RESETSTAT`, `REWRITE`), `COMMAND` (`COUNT`, `DOCS`), `INFO`, `DBSIZE`, `STATS`.
-- **Keys & Strings**: `GET`, `SET key value` (no `EX`/`PX`/`NX`/`XX`/`GET` modifiers), `SETNX`, `MSET`, `MGET`, `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `STRLEN`, `KEYS pattern`, `SCAN cursor [MATCH pattern] [COUNT n]`.
+### Supported Command Subset (25 Commands)
 
-Unsupported command classes (TTL/expiry, counters, pub/sub, `MULTI`/`EXEC`, `FLUSHDB`/`FLUSHALL`, hashes/lists/sets/sorted sets) return explicit `ERR` replies.
+| Category | Commands |
+|---|---|
+| **Connection & Server** | `PING [msg]`, `ECHO msg`, `QUIT`, `RESET`, `SELECT 0`, `HELLO [2]`, `AUTH [user] pass` |
+| **Introspection & Config** | `CLIENT` (`ID`, `SETNAME`, `GETNAME`, `INFO`, `SETINFO`, `NO-EVICT`, `NO-TOUCH`, `UNPAUSE`, `LIST`), `CONFIG` (`GET`, `SET`, `RESETSTAT`, `REWRITE`), `COMMAND` (`COUNT`, `DOCS`), `INFO`, `DBSIZE`, `STATS` |
+| **Keys & Strings** | `GET`, `SET key value` (no `EX`/`PX`/`NX`/`XX`/`GET`), `SETNX`, `MSET`, `MGET`, `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `STRLEN`, `KEYS pattern`, `SCAN cursor [MATCH pattern] [COUNT n]` |
+
+Unsupported Redis command classes (TTL/expiry, counters, pub/sub, `MULTI`/`EXEC`, `FLUSHDB`/`FLUSHALL`, hashes, lists, sets, sorted sets) return explicit `ERR` responses.
 
 ---
 
 ## MCP server (`faze-mcp`)
 
-`faze-mcp` speaks newline-delimited JSON-RPC 2.0 over stdio for LLM/agent tool integration (`protocolVersion` `2024-11-05` by default). Only one process may hold a data directory lock at a time.
+`faze-mcp` speaks newline-delimited JSON-RPC 2.0 over stdio for LLM and agent tool integration (`protocolVersion` `2024-11-05` by default). Only one process may hold the data directory lock at a time.
 
 ```bash
 faze-mcp --dir DIR [--nosync] [--profile PRESET] [--keyfile FILE] [--keyenv FAZE_MASTER_KEY]
 ```
 
-Exposed tools:
-- `put`, `get`, `delete`, `scan` (`start`, `end`, `limit` up to `100000`, default `1000`): Byte args accept a string or `{"b64": "..."}`; byte results return `{"v": "..."}` or `{"v_b64": "..."}`.
-- `stats`, `verify`
-- `insert`, `query`: Typed schema writes and compiled-plan queries (`uint64`, `int64`, `string`, `bytes`; ops `eq`, `ne`, `gt`, `ge`, `lt`, `le`).
+### Exposed Tools
+
+| Tool | Description |
+|---|---|
+| `put` | Store a value under a key (byte args accept string or `{"b64": "..."}`) |
+| `get` | Fetch a key (`{"v": "..."}` for UTF-8, `{"v_b64": "..."}` for binary) |
+| `delete` | Delete a key |
+| `scan` | Scan a range (`start`, `end`, `limit` up to `100000`, default `1000`) |
+| `stats` | Return per-level file/byte counts, `wal_bytes`, `memtable_bytes`, `visible_seq` |
+| `verify` | Run offline integrity verification across all store files |
+| `insert` | Insert typed rows using a schema (`uint64`, `int64`, `string`, `bytes`) |
+| `query` | Execute compiled-plan predicates (`eq`, `ne`, `gt`, `ge`, `lt`, `le`) |
 
 ---
 
 ## C ABI (`cdylib`)
 
-[`cdylib/`](cdylib/README.md) builds a panic-safe `cdylib` (`libfaze_cdylib`) for Go (`cgo`), Python (`ctypes`), or any C FFI caller:
+[`cdylib/`](cdylib/README.md) builds a panic-safe shared library (`libfaze_cdylib.so` / `.dylib` / `.dll`) for Go (`cgo`), Python (`ctypes`), and other C FFI callers:
 
-- `fz_open(dir, no_sync, memtable_mb)` / `fz_open_keyed(dir, no_sync, memtable_mb, key, klen)`
-- `fz_put`, `fz_get`, `fz_delete`
-- `fz_keys_collect`, `fz_keys_range`, `fz_free`
-- `fz_flush`, `fz_close`, `fz_noop`
+| Function | Purpose |
+|---|---|
+| `fz_open(dir, no_sync, memtable_mb)` | Open an unencrypted database handle |
+| `fz_open_keyed(dir, no_sync, memtable_mb, key, klen)` | Open with AES-256-GCM at-rest encryption |
+| `fz_put` / `fz_get` / `fz_delete` | Point write, read, and delete operations |
+| `fz_keys_collect` / `fz_keys_range` | Collect all keys or `[start, end)` keys into a packed buffer |
+| `fz_free(ptr, len)` | Free a buffer returned by `fz_keys_collect` or `fz_keys_range` |
+| `fz_flush(db)` | Runtime WAL checkpoint (flush memtables + truncate WAL) |
+| `fz_close(db)` | Flush and close the database handle |
+| `fz_noop()` | FFI call overhead baseline |
 
 ---
 
 ## Testing & Crash Verification
 
-- `cargo test --release`: Runs unit tests (`tests/unit_modules.rs`, white-box tests), integration tests (`tests/db_integration.rs`), and end-to-end binary/crash tests (`tests/binaries_and_crash.rs`).
-- `killstorm`: Binary (`src/bin/killstorm.rs`) with `storm <dir> <rounds>` and `verify <dir> <acklog>` modes for exercising hard-kill durability and vlog garbage collection.
+- **`cargo test --release`**: Runs unit tests (`tests/unit_modules.rs`, white-box tests), integration tests (`tests/db_integration.rs`), and end-to-end binary/crash tests (`tests/binaries_and_crash.rs`).
+- **`killstorm`** (`src/bin/killstorm.rs`): Standalone crash-testing binary with `storm <dir> <rounds>` and `verify <dir> <acklog>` subcommands for exercising hard-kill durability and vlog garbage collection.
 
 ---
 
