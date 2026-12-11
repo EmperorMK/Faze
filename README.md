@@ -11,6 +11,16 @@
 
 ---
 
+## Quick Install
+
+```sh
+curl -fsSL https://faze.auxlo.xyz/install.sh | sh
+```
+
+Installs `faze`, `faze-mcp` and `faze-server` into `~/.local/bin` (macOS and Linux, amd64 and arm64). Prebuilt tarballs are also on the [releases page](https://github.com/EmperorMK/Faze/releases).
+
+---
+
 ## Contents
 
 - [Architecture & Features](#architecture--features)
