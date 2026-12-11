@@ -1,6 +1,6 @@
-<p align="center"><img src="faze-wordmark.jpg" alt="Faze" width="520"></p>
-
 # Faze (Rust)
+
+<p align="center"><img src="faze-wordmark.jpg" alt="Faze" width="520"></p>
 
 **Faze** is a high-performance, concurrent, leveled LSM-tree key/value storage engine written in **Rust**, migrated from its original Go implementation. It features ACID transactions, MVCC, Write-Ahead Logging (WAL) with crash recovery, Value Log (`vlog`) separation for large values, AES-256-GCM encryption at rest, a RESP2-compatible TCP server, and a Model Context Protocol (MCP) JSON-RPC stdio server.
 
