@@ -2,7 +2,7 @@
 
 <p align="center"><img src="faze-wordmark.jpg" alt="Faze" width="520"></p>
 
-Embedded, concurrent LSM-tree key/value storage engine in Rust with WAL crash recovery, optimistic transactions, value-log separation, at-rest encryption, native streams, a typed query planner, a RESP2 TCP server, an MCP stdio server, and a C ABI.
+A fast, disk-backed LSM key/value engine in Rust. Crash-safe writes, honest errors, optional encryption at rest, and drop-in Redis, MCP, and C interfaces.
 
 ---
 
