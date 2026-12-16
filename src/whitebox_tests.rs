@@ -1026,3 +1026,170 @@ fn stats_counts_tombstones_left_behind_by_a_previous_process() {
     assert_eq!(d.stats().tombstone_bytes, 16);
     d.close().unwrap();
 }
+
+#[test]
+fn test_partial_l0_compaction_merges_oldest_first() {
+    // Regression: partial L0 compaction used to take the newest files,
+    // leaving the oldest in L0 where its stale values and tombstones
+    // shadowed the merged output in L1.
+    let dir = TempDir::new().unwrap();
+    let opts = Options {
+        no_sync: true,
+        memtable_size: 1 << 30,
+        l0_trigger: 100,
+        level_ratio: 100,
+        ..Default::default()
+    };
+    let d = open_test(dir.path(), Some(opts.clone()));
+    d.put(b"a", b"old").unwrap();
+    d.put(b"b", b"alive").unwrap();
+    d.flush().unwrap();
+    d.put(b"a", b"new").unwrap();
+    d.delete(b"b").unwrap();
+    d.flush().unwrap();
+    d.put(b"c", b"third").unwrap();
+    d.flush().unwrap();
+    assert_eq!(d.inner().mu.read().levels[0].len(), 3);
+
+    // Merge only two of the three L0 files.
+    d.inner().compact(0, 2);
+    assert_eq!(d.inner().mu.read().levels[0].len(), 1);
+    assert_eq!(d.get(b"a").unwrap(), b"new");
+    assert!(d.get(b"b").unwrap_err().is_not_found());
+    assert_eq!(d.get(b"c").unwrap(), b"third");
+    d.close().unwrap();
+
+    let d = open_test(dir.path(), Some(opts));
+    assert_eq!(d.get(b"a").unwrap(), b"new");
+    assert!(d.get(b"b").unwrap_err().is_not_found());
+    assert_eq!(d.get(b"c").unwrap(), b"third");
+    d.close().unwrap();
+}
+
+#[test]
+fn test_visible_seq_is_a_watermark_not_a_max() {
+    // Regression: a write completing out of order must not publish its seq
+    // while a lower claimed seq is still in flight, or a snapshot taken at
+    // the published seq gains the in-flight write retroactively.
+    let dir = TempDir::new().unwrap();
+    let d = open_test(
+        dir.path(),
+        Some(Options {
+            no_sync: true,
+            memtable_size: 1 << 30,
+            ..Default::default()
+        }),
+    );
+    let inner = d.inner();
+    let base = inner.visible_seq.load(AtomOrd::Acquire);
+
+    // Claim a seq and hold it in flight; the next put completes ahead of it.
+    let held = inner.seq.fetch_add(1, AtomOrd::AcqRel);
+    assert_eq!(held, base + 1);
+    d.put(b"ahead", b"v").unwrap();
+    assert_eq!(
+        inner.visible_seq.load(AtomOrd::Acquire),
+        base,
+        "visible_seq jumped over an in-flight seq"
+    );
+    assert!(d.get(b"ahead").unwrap_err().is_not_found());
+
+    // Completing the held seq releases the watermark over both.
+    inner.complete_seq(held);
+    assert_eq!(inner.visible_seq.load(AtomOrd::Acquire), base + 2);
+    assert_eq!(d.get(b"ahead").unwrap(), b"v");
+
+    // A burned seq (commit error after claiming) must not stall the
+    // watermark: force commit_single to fail with no WAL and check the
+    // watermark still advances past the claimed seq.
+    let burned = inner.seq.fetch_add(1, AtomOrd::AcqRel);
+    *inner.wal.write() = None;
+    let res = inner.commit_single(b"burned", b"v", burned, KIND_PUT, 0);
+    assert!(res.is_err());
+    assert_eq!(inner.visible_seq.load(AtomOrd::Acquire), burned);
+    d.close().unwrap();
+}
+
+fn vlog_live_sum(d: &DB) -> i64 {
+    d.inner()
+        .mu
+        .read()
+        .vlog_live
+        .as_ref()
+        .map(|m| m.values().sum())
+        .unwrap_or(0)
+}
+
+#[test]
+fn test_vlog_drops_applied_after_manifest_and_reclaim() {
+    // Overwrite + flush + compaction: the shadowed version's vlog reference
+    // is dropped once the merged SST set is durable, reads survive reopen,
+    // and the persisted accounting matches the one live value.
+    let dir = TempDir::new().unwrap();
+    let opts = Options {
+        no_sync: true,
+        memtable_size: 1 << 30,
+        value_log_threshold: 1024,
+        l0_trigger: 100,
+        level_ratio: 100,
+        ..Default::default()
+    };
+    let big1 = vec![b'A'; 4096];
+    let big2 = vec![b'B'; 4096];
+    let d = open_test(dir.path(), Some(opts.clone()));
+    d.put(b"k", &big1).unwrap();
+    d.flush().unwrap();
+    d.put(b"k", &big2).unwrap();
+    d.flush().unwrap();
+    assert_eq!(vlog_live_sum(&d), 8192);
+
+    d.inner().compact(0, 2);
+    assert_eq!(d.get(b"k").unwrap(), big2);
+    assert_eq!(vlog_live_sum(&d), 4096);
+    // Checkpoint persists the decremented accounting in the manifest.
+    d.flush().unwrap();
+    d.close().unwrap();
+
+    let d = open_test(dir.path(), Some(opts));
+    assert_eq!(d.get(b"k").unwrap(), big2);
+    assert_eq!(vlog_live_sum(&d), 4096);
+    d.close().unwrap();
+}
+
+#[test]
+fn test_vlog_drops_not_applied_when_manifest_save_fails() {
+    // Regression: compaction used to drop vlog references during the merge,
+    // before the manifest save. If that save fails (or the process crashes
+    // first), the still-live SSTs point into a vlog file whose count was
+    // already decremented, possibly to deletion. Force the manifest save
+    // to fail and check the accounting and data are untouched.
+    let dir = TempDir::new().unwrap();
+    let opts = Options {
+        no_sync: true,
+        memtable_size: 1 << 30,
+        value_log_threshold: 1024,
+        l0_trigger: 100,
+        level_ratio: 100,
+        ..Default::default()
+    };
+    let big1 = vec![b'A'; 4096];
+    let big2 = vec![b'B'; 4096];
+    let d = open_test(dir.path(), Some(opts));
+    d.put(b"k", &big1).unwrap();
+    d.flush().unwrap();
+    d.put(b"k", &big2).unwrap();
+    d.flush().unwrap();
+    assert_eq!(vlog_live_sum(&d), 8192);
+
+    // A directory where MANIFEST.tmp must be written makes the save fail.
+    fs::create_dir(dir.path().join("MANIFEST.tmp")).unwrap();
+    d.inner().compact(0, 2);
+    assert_eq!(
+        vlog_live_sum(&d),
+        8192,
+        "vlog refs dropped despite manifest save failure"
+    );
+    assert_eq!(d.get(b"k").unwrap(), big2);
+    fs::remove_dir(dir.path().join("MANIFEST.tmp")).unwrap();
+    d.close().unwrap();
+}

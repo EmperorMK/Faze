@@ -1,76 +1,131 @@
 # Faze
 
-A lightweight LSM key/value storage engine written from scratch in Go.
-Dependency-free, no cgo, single-process embedded storage: a crash-safe
-WAL with group commit, memtables, tiered SSTables with bloom filters and
-mmap reads, compaction, transactions with conflict detection, snapshots,
-backup/restore, a typed query layer, and a verify tool. Designed so the
-whole behavior surface can be understood and operated from this document
-plus ARCHITECTURE.md.
+A fast, disk-backed LSM key/value storage engine written from scratch in
+Rust (crate version 0.2.0). Single-process embedded storage: crash-safe
+WAL with group commit, arena skiplist memtable, leveled SSTables with
+Bloom filters and a shared block cache, a WiscKey-style value log for
+large values, optimistic transactions, snapshots, native streams,
+prefix retention rules, a typed query layer, optional AES-256-GCM
+encryption at rest, backup/restore, and an offline verify tool.
+Interfaces: Rust library, CLI, RESP2 TCP server, MCP server over stdio,
+and a C ABI. Designed so the whole behavior surface can be understood
+and operated from this document plus ARCHITECTURE.md.
+
+Faze began as a Go implementation; CHANGELOG.md entries up to 1.2.0
+describe that version. This document describes the Rust crate.
 
 ## Start here
 
-- README.md: features, quick start, benchmarks, honest tradeoff notes.
-- ARCHITECTURE.md: the invariants — write path, read path, corruption
-  policy, error taxonomy, concurrency rules, on-disk layout.
-- CHANGELOG.md: versioned history of behavior changes.
+- README.md: features, quick start, tuning profiles, benchmarks, honest
+  tradeoff notes.
+- ARCHITECTURE.md: the design: write path, read path, corruption
+  policy, error taxonomy, concurrency rules, on-disk layout, known
+  limitations.
+- HUMAN.md: the same architecture without the vocabulary.
+- CHANGELOG.md: versioned history (Go history, then the Rust crate).
 - LICENSE: project license.
 
 ## For agents
 
-- `faze -json` on get/scan/stats/put/delete/verify emits machine-readable
-  JSON on stdout; byte fields become strings when valid UTF-8 and base64
-  `<field>_b64` fields otherwise. Exit codes: 0 success, 1 error or failed
-  verify, 2 usage error.
-- Error handling: branch on sentinel errors with errors.Is —
-  db.ErrNotFound, db.ErrConflict, db.ErrClosed, db.ErrLocked, db.ErrCorrupt.
-- `faze verify --dir DIR` checks every file offline and exits 1 on any
-  failure with a per-file FAIL report (JSON: {"ok":false,"bad":N,"files":[...]}).
-- Tuning profiles: `Options.ApplyProfile(p)` presets the knobs for a
-  workload (balanced, hot-reads, bulk-ingest, low-memory; README section
-  "Tuning profiles" has the full table). Profiles never touch durability.
-- `faze-mcp --dir DIR` is an MCP (Model Context Protocol) server over
-  stdio: newline-delimited JSON-RPC 2.0, no external dependencies. Tools:
-  put, get, delete, scan, stats, verify, insert, query. Byte arguments
-  take a plain string or {"b64": "..."}; responses render bytes as
-  {"v": "..."} when UTF-8, {"v_b64": "..."} otherwise. insert/query take
-  a typed schema {"table", "fields":[{"name","type","in_key"}]} plus
-  predicates {"field","op","value"} (ops: eq ne gt ge lt le) and run the
-  same compiled plans the Go API uses. A db is locked to one process:
-  keep the MCP server the sole writer of its data directory.
-- Every scan can be canceled through ScanContext; the merge iterators
-  stop mid-scan.
-- `DB.Recover()` reruns crash recovery while the process stays up: it
-  drains in-flight writes, closes the log (flushing buffered records),
-  replays the valid prefix into a fresh memtable, truncates any torn or
-  corrupted tail, and reopens the log clean. Use it to clear a sticky
-  WAL error without restarting the embedding application.
-- Durable writes are the default; NoSync trades durability for speed.
-  The corruption policy (clean-prefix WAL replay, ErrCorrupt on bad SSTs)
-  is documented and tested — read ARCHITECTURE.md before relying on either.
-- At-rest encryption: pass `-keyfile FILE` or `-keyenv NAME` (env var
-  holding the key; default `FAZE_MASTER_KEY`) to any `faze`/`faze-mcp`
-  command on an encrypted database, or set
-  `Options.Encryption` (encrypt.NewConfig(keyMaterial), any passphrase or
-  32 raw bytes) in Go. Every file the engine writes is sealed
-  AES-256-GCM under a per-file data key wrapped by your master key; the
-  key never touches disk. Opening without the key fails with
-  db.ErrEncrypted, the wrong key with db.ErrWrongKey. A plaintext
-  database opened with a key keeps old files plaintext and seals new
-  ones; backups carry their source's encryption; verify takes the same
-  key. Costs ~6µs of CPU per write, reads unchanged (README section
-  "Encryption at rest" has the full contract and numbers).
+- `faze --dir DIR --json COMMAND` (also `-json`) on put/get/delete/
+  scan/stats/verify emits machine-readable JSON on stdout. Byte values
+  render as nested objects: {"v": "..."} when valid UTF-8,
+  {"v_b64": "..."} otherwise, for both keys and values. Exit codes:
+  0 success, 1 runtime error or failed verify in human mode, 2 usage
+  error. In JSON mode, verify reports {"ok": false, ...}; check the
+  "ok" field instead of relying on the exit code.
+- CLI commands: put, get, delete, scan (inclusive both ends), stats,
+  verify, audit, repair, compact --full, backup DSTDIR,
+  restore BACKUPDIR NEWDIR, dump, bench, demo. Backup/restore operate
+  on directories. Flags: --dir, --nosync, --profile, --json,
+  --keyfile, --keyenv (default FAZE_MASTER_KEY).
+- Errors are `FazeError` variants with `is_*` predicates:
+  NotFound, Conflict, Closed, Locked, Corrupt, Format, Encrypted,
+  WrongKey, Busy, Io, Other. Branch with is_not_found(), is_conflict(),
+  is_closed(), is_locked(), is_corrupt(), and so on.
+- `faze verify --dir DIR` checks MANIFEST, SSTs (including orphans),
+  WAL, and vlog offline. Torn WAL/vlog tails and orphan SSTs are notes,
+  not failures, because recovery handles them by design.
+  `faze repair` clamps MANIFEST vlog accounting to validated extents;
+  run it offline with the database's key.
+- Tuning profiles: `opts.apply_profile(Profile::...)` or `--profile
+  NAME` (balanced, hot-reads, bulk-ingest, low-memory; README has the
+  table). Profiles never change durability.
+- Durable writes are the default: a commit returns after WAL fdatasync.
+  `no_sync` / `--nosync` trades durability for speed. The corruption
+  policy is clean-prefix WAL replay and loud `Corrupt` errors on bad
+  SSTs; read ARCHITECTURE.md before relying on either.
+- `DB::recover()` reruns crash recovery in-process: it drains writes,
+  replays the valid WAL prefix, and truncates a torn or corrupt tail.
+- Transactions are optimistic: `db.new_txn()`, buffered reads/writes,
+  `commit()` validates read/write sets and returns Conflict on a
+  write-write or read-write conflict. Iterator reads are not tracked
+  and scans have no phantom protection. Snapshots (`db.new_snapshot()`)
+  pin a sequence for point-in-time get/scan.
+- Streams: `set_head`/`head` keep a mutable record per stream;
+  `append`/`read_turns` store sequential turns; the engine sweeps old
+  turns automatically (default keep 200, max age 30 days). Retention
+  rules expire key prefixes by age and count.
+- `faze-mcp --dir DIR` is an MCP server over stdio: newline-delimited
+  JSON-RPC 2.0. Tools: put, get, delete, scan, stats, verify, insert,
+  query. Byte arguments take a plain string or {"b64": "..."};
+  responses render bytes as {"v": "..."} or {"v_b64": "..."}. Scan
+  bounds are inclusive on both ends; limit (default 1000) truncates
+  the result. insert/query take a typed schema {"table",
+  "fields":[{"name","type","in_key"}]} plus predicates
+  {"field","op","value"} (ops: eq ne gt ge lt le). One process holds
+  the data directory lock: keep the MCP server the sole writer.
+- `faze-server --dir DIR [--addr 127.0.0.1:6379] [--password PASS]`
+  speaks RESP2, a 25-command Redis subset (PING, GET, SET, SETNX,
+  MSET, MGET, DEL, EXISTS, KEYS, SCAN, INFO, AUTH, and friends).
+  Unsupported classes (TTL, counters, pub/sub, MULTI, hashes, lists,
+  sets) return explicit errors. Keep it on localhost unless exposure
+  is deliberate: request parsing happens before authentication.
+- At-rest encryption: `EncryptionConfig::new(material)` in Rust, or
+  `--keyfile FILE` / `--keyenv VAR` on the binaries. Every newly
+  written WAL, SST, MANIFEST, and vlog file is sealed AES-256-GCM
+  under a per-file data key wrapped by the master key; the master key
+  never touches disk. Key material is hashed once with SHA-256 (no
+  salt, no stretching), so use high-entropy material, ideally 32
+  random bytes, not a memorable passphrase. If the named env var is
+  unset or empty the binaries open unencrypted, so verify it is set.
+  Opening without the key fails Encrypted, the wrong key WrongKey.
+  A plaintext store opened with a key keeps old files plaintext and
+  seals new ones; backups carry their source's encryption state.
+- C ABI in cdylib/: fz_open, fz_open_keyed, fz_put, fz_get, fz_delete,
+  fz_keys_collect, fz_keys_range, fz_flush, fz_free, fz_close,
+  fz_noop. Panics are caught at the boundary; pass valid non-null
+  pointers. Buffers from fz_keys_collect/fz_keys_range are freed with
+  fz_free(ptr, len).
 
 ## Layout
 
-- cmd/faze/          CLI and demo driver
-- cmd/faze-mcp/      MCP server exposing the engine to agents over stdio
-- internal/core/      shared types (Entry, batches)
-- internal/wal/       write-ahead log: write queue, group commit, CRC recovery
-- internal/memtable/  in-memory sorted table
-- internal/encrypt/   at-rest encryption: AES-256-GCM envelope, key wrap
-- internal/sst/       SST format v3: blocks, index, bloom filter, optional
-                      per-file encryption
-- internal/db/        the engine: LSM levels, compaction, transactions,
-                      snapshots, backup/restore, file locking, verify
-- internal/query/     typed schemas, prefix-encoded keys, compiled plans
+- src/lib.rs        public surface and module tree
+- src/db.rs         engine: open/close, levels, entry points, stats
+- src/write.rs      commit path, flush, checkpoint
+- src/wal.rs        write-ahead log: group commit, CRC32C recovery
+- src/memtable.rs   arena skiplist memtable
+- src/sst.rs        SST format v4: blocks, index, Bloom, block cache
+- src/compact.rs    leveled compaction
+- src/manifest.rs   MANIFEST load/save
+- src/vlog.rs       value log for large values
+- src/core.rs       entries, comparison, FazeError
+- src/txn.rs        optimistic transactions
+- src/snapshot.rs   snapshots, backup/restore
+- src/streams.rs    native streams and sweeping
+- src/retention.rs  retention rules and sweeper
+- src/query.rs      typed schemas, prefix-encoded keys, compiled plans
+- src/encrypt.rs    AES-256-GCM envelope encryption
+- src/verify.rs     offline verify and repair
+- src/iter.rs       merge-iterator core
+- src/iterator.rs   DB-level iterators
+- src/profile.rs    tuning profiles
+- src/resp.rs       RESP2 wire format
+- src/server.rs     RESP2 server logic
+- src/bin/faze.rs        CLI
+- src/bin/faze-server.rs RESP2 server binary
+- src/bin/faze-mcp.rs    MCP server over stdio
+- src/bin/killstorm.rs   crash-testing harness
+- cdylib/           C ABI wrapper
+- tests/            unit, integration, binary/crash tests
+- benches/          benchmark harness

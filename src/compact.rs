@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::atomic::Ordering as AtomOrd;
 use std::sync::Arc;
 
-use crate::core::Result;
+use crate::core::{Result, VLogPtr};
 use crate::db::{now_unix_nanos, DbInner, ReaderGuard};
 use crate::iter::{MergeIter, MergeSource, SourceIter, SstIterSource};
 use crate::memtable::Memtable;
@@ -51,7 +51,13 @@ impl DbInner {
         let (src_files, next) = {
             let st = self.mu.read();
             let mut src_files = st.levels[from].clone();
-            src_files.sort_unstable_by(|a, b| b.cmp(a));
+            // Oldest first (file ids are zero-padded, so name order is age
+            // order). A partial compaction must merge the oldest files: L0 is
+            // searched before deeper levels, so leaving an old L0 file behind
+            // would let its stale values and tombstones shadow the newer
+            // output just merged down. For deeper levels the files are
+            // range-disjoint, so oldest-first is simply the safe default.
+            src_files.sort_unstable();
             if src_files.len() > take {
                 src_files.truncate(take);
             }
@@ -77,7 +83,7 @@ impl DbInner {
 
         let min_snap = self.min_active_seq();
         let bottom = from + 1 >= self.opts.max_level - 1;
-        let Ok(outputs) = self.merge_into(guards, min_snap, bottom) else {
+        let Ok((outputs, drops)) = self.merge_into(guards, min_snap, bottom) else {
             return;
         };
 
@@ -121,6 +127,10 @@ impl DbInner {
             }
             removed
         };
+        // Reached only when the manifest save above succeeded (it returns
+        // early otherwise): the merged output is now the durable live set,
+        // so the shadowed entries' vlog references may be dropped.
+        self.apply_vlog_drops(&drops);
 
         let dead: Vec<_> = {
             let mut pool = self.readers.write();
@@ -221,12 +231,17 @@ impl DbInner {
         Ok((out_guards, picked))
     }
 
+    /// Merge the guarded source files into new SSTs. Returns the output
+    /// file names plus the vlog references held by entries that were
+    /// shadowed, tombstoned at the bottom level, or age-expired; the caller
+    /// applies those drops only after the manifest save that makes the
+    /// output the durable live set.
     fn merge_into(
         self: &Arc<Self>,
         guards: Vec<ReaderGuard>,
         min_snap: u64,
         bottom: bool,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, Vec<VLogPtr>)> {
         let mut srcs = Vec::with_capacity(guards.len());
         for (i, guard) in guards.into_iter().enumerate() {
             let bit = guard.reader().iter_uncached();
@@ -243,6 +258,7 @@ impl DbInner {
         let mut have_last = false;
         let mut drop_rest = false;
         let mut prev_seq = 0u64;
+        let mut drops: Vec<VLogPtr> = Vec::new();
         let now = now_unix_nanos();
 
         let finish_writer =
@@ -265,12 +281,12 @@ impl DbInner {
                 drop_rest = false;
                 prev_seq = e.seq;
                 if bottom && e.is_tomb() {
-                    self.drop_vlog_ref_entry(e.kind, e.value);
+                    Self::collect_vlog_drop(e.kind, e.value, &mut drops);
                     drop_rest = true;
                     continue;
                 }
                 if bottom && self.age_expired_at(e.key, e.write_time, None, now) {
-                    self.drop_vlog_ref_entry(e.kind, e.value);
+                    Self::collect_vlog_drop(e.kind, e.value, &mut drops);
                     drop_rest = true;
                     continue;
                 }
@@ -278,7 +294,7 @@ impl DbInner {
                 if drop_rest || prev_seq <= min_snap {
                     if e.is_tomb() {
                     }
-                    self.drop_vlog_ref_entry(e.kind, e.value);
+                    Self::collect_vlog_drop(e.kind, e.value, &mut drops);
                     drop_rest = true;
                     continue;
                 }
@@ -305,7 +321,7 @@ impl DbInner {
             return Err(err);
         }
         finish_writer(&mut writer, &mut outputs)?;
-        Ok(outputs)
+        Ok((outputs, drops))
     }
 
     pub(crate) fn prune_conflicts_locked(&self, cm: &mut crate::db::CommitState) {

@@ -53,7 +53,7 @@ Installs `faze`, `faze-mcp` and `faze-server` into `~/.local/bin` (macOS and Lin
 
 - **Transactions & Snapshots** (`src/txn.rs`, `src/snapshot.rs`)
   - Snapshot-isolated reads pinned at `visible_seq`.
-  - `Txn` buffers writes and validates read/write sets on `commit()`, returning `FazeError::Conflict` on write-write or read-write conflicts.
+  - `Txn` buffers writes and validates read/write sets on `commit()`, returning `FazeError::Conflict` on write-write or read-write conflicts. Iterator reads are not tracked and scans have no phantom protection.
   - `Snapshot` exposes point-in-time `get` and `scan`.
 
 - **Native Streams** (`src/streams.rs`)
@@ -287,7 +287,7 @@ Apply a preset with `opts.apply_profile(Profile::...)`, `opts.apply_profile_name
 
 ## Encryption at rest
 
-Enable encryption in Rust via `EncryptionConfig::new(material)` (passphrase or raw bytes `>= 8` bytes; hashed with SHA-256 to derive the master AES-256-GCM key), or pass `--keyfile FILE` / `--keyenv VAR` (defaults to `FAZE_MASTER_KEY`) to `faze`, `faze-server`, and `faze-mcp`.
+Enable encryption in Rust via `EncryptionConfig::new(material)` (raw bytes `>= 8` bytes; hashed once with SHA-256, no salt or stretching, to derive the master AES-256-GCM key, so use high-entropy material such as 32 random bytes rather than a memorable passphrase), or pass `--keyfile FILE` / `--keyenv VAR` (defaults to `FAZE_MASTER_KEY`) to `faze`, `faze-server`, and `faze-mcp`. If the named environment variable is unset or empty, the binaries open the database unencrypted, so verify it is actually set in deployments that require encryption.
 
 - **Envelope Encryption**: Every newly written WAL, SST, MANIFEST, and vlog file receives a random 32-byte data encryption key (DEK) wrapped by the master key in a 76-byte `FZENCRT\x01` header.
 - **Scoped Authentication**: Each encrypted unit binds its file scope and offset into the AEAD additional authenticated data (AAD), preventing ciphertext relocation across files or positions.
@@ -311,7 +311,7 @@ Single-dash (`-flag`) and double-dash (`--flag`) forms are both accepted.
 | `--dir DIR` | `faze-data` | Database directory |
 | `--nosync` | `false` | Skip `fdatasync`/`fsync` on WAL commits |
 | `--profile PRESET` | — | Apply `balanced`, `hot-reads`, `bulk-ingest`, or `low-memory` |
-| `--json` | `false` | Emit JSON on `put`, `get`, `delete`, `scan`, `stats`, `verify` (`*_b64` / `v_b64` for binary) |
+| `--json` | `false` | Emit JSON on `put`, `get`, `delete`, `scan`, `stats`, `verify` (byte values as nested `{"v": ...}` / `{"v_b64": ...}` objects) |
 | `--keyfile FILE` | — | Read master key from `FILE` (32 raw bytes or trimmed text) |
 | `--keyenv VAR` | `FAZE_MASTER_KEY` | Read master key from env var `VAR` (pass `""` to disable) |
 
@@ -324,7 +324,7 @@ Single-dash (`-flag`) and double-dash (`--flag`) forms are both accepted.
 | `delete KEY` | Delete a key |
 | `scan START END` | Scan keys in `[START, END]` |
 | `stats` | Print engine level, WAL, memtable, and tombstone stats |
-| `verify` | Offline check of `MANIFEST`, SSTs (including orphans), WAL, and vlog (exits `1` on failure) |
+| `verify` | Offline check of `MANIFEST`, SSTs (including orphans), WAL, and vlog (exits `1` on failure in human mode; in `--json` mode check the `"ok"` field) |
 | `audit` | Cross-check `MANIFEST.vlog_live` and live pointers against vlog files on disk |
 | `repair` | Clamp `MANIFEST.vlog_live` to validated vlog file sizes |
 | `compact --full` | Compact all levels down to the bottom level |
@@ -377,7 +377,7 @@ faze-mcp --dir DIR [--nosync] [--profile PRESET] [--keyfile FILE] [--keyenv FAZE
 | `put` | Store a value under a key (byte args accept string or `{"b64": "..."}`) |
 | `get` | Fetch a key (`{"v": "..."}` for UTF-8, `{"v_b64": "..."}` for binary) |
 | `delete` | Delete a key |
-| `scan` | Scan a range (`start`, `end`, `limit` up to `100000`, default `1000`) |
+| `scan` | Scan a range, inclusive on both ends (`start`, `end`, `limit` truncates the result, default `1000`) |
 | `stats` | Return per-level file/byte counts, `wal_bytes`, `memtable_bytes`, `visible_seq` |
 | `verify` | Run offline integrity verification across all store files |
 | `insert` | Insert typed rows using a schema (`uint64`, `int64`, `string`, `bytes`) |
@@ -387,7 +387,7 @@ faze-mcp --dir DIR [--nosync] [--profile PRESET] [--keyfile FILE] [--keyenv FAZE
 
 ## C ABI (`cdylib`)
 
-[`cdylib/`](cdylib/README.md) builds a panic-safe shared library (`libfaze_cdylib.so` / `.dylib` / `.dll`) for Go (`cgo`), Python (`ctypes`), and other C FFI callers:
+[`cdylib/`](cdylib/README.md) builds a shared library (`libfaze_cdylib.so` / `.dylib` / `.dll`) for Go (`cgo`), Python (`ctypes`), and other C FFI callers. Panics are caught at the boundary; callers must pass valid, non-null pointers:
 
 | Function | Purpose |
 |---|---|

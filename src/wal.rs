@@ -74,6 +74,8 @@ pub fn wal_size(path: &Path) -> i64 {
 pub fn truncate_to(path: &Path, good_size: i64) -> Result<()> {
     let f = OpenOptions::new().write(true).open(path)?;
     f.set_len(good_size as u64)?;
+    // Sync so a crash cannot resurrect the truncated tail.
+    f.sync_all()?;
     Ok(())
 }
 

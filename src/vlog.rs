@@ -225,6 +225,9 @@ impl ValueLog {
     fn roll_locked(&self, inner: &mut VLogInner) -> Result<()> {
         let id = inner.next_id;
         let st = Self::open_file(&self.dir, id, self.cfg.as_deref())?;
+        // Sync the directory so the new file's entry is durable before any
+        // WAL record pointing into it can be acknowledged.
+        sync_dir(&self.dir)?;
         inner.files.insert(id, st);
         inner.cur = id;
         inner.next_id = id + 1;

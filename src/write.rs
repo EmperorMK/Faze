@@ -18,6 +18,23 @@ impl DbInner {
         kind: u8,
         write_time: i64,
     ) -> Result<()> {
+        let res = self.commit_single_inner(key, value, seq, kind, write_time);
+        if res.is_err() {
+            // The seq was claimed but nothing landed in a memtable. Mark it
+            // complete so a burned seq cannot stall the visible watermark.
+            self.complete_seq(seq);
+        }
+        res
+    }
+
+    fn commit_single_inner(
+        self: &Arc<Self>,
+        key: &[u8],
+        value: &[u8],
+        seq: u64,
+        kind: u8,
+        write_time: i64,
+    ) -> Result<()> {
         let now = if write_time == 0 {
             now_unix_nanos()
         } else {
@@ -95,7 +112,7 @@ impl DbInner {
             }
         };
 
-        self.advance_visible_seq(seq);
+        self.complete_seq(seq);
         if rotated {
             if backlog >= FLUSH_BACKLOG_LIMIT {
                 self.flush_oldest();
@@ -108,7 +125,16 @@ impl DbInner {
         Ok(())
     }
 
-    pub(crate) fn commit_batch(self: &Arc<Self>, mut entries: Vec<Entry>, seq: u64) -> Result<()> {
+    pub(crate) fn commit_batch(self: &Arc<Self>, entries: Vec<Entry>, seq: u64) -> Result<()> {
+        let res = self.commit_batch_inner(entries, seq);
+        if res.is_err() {
+            // See commit_single: a burned seq must not stall the watermark.
+            self.complete_seq(seq);
+        }
+        res
+    }
+
+    fn commit_batch_inner(self: &Arc<Self>, mut entries: Vec<Entry>, seq: u64) -> Result<()> {
         let now = now_unix_nanos();
         let mut ptrs: Vec<VLogPtr> = Vec::new();
         for e in &mut entries {
@@ -166,7 +192,7 @@ impl DbInner {
             }
         };
 
-        self.advance_visible_seq(seq);
+        self.complete_seq(seq);
         if rotated {
             if backlog >= FLUSH_BACKLOG_LIMIT {
                 self.flush_oldest();
@@ -179,20 +205,30 @@ impl DbInner {
         Ok(())
     }
 
-    #[inline]
-    fn advance_visible_seq(&self, seq: u64) {
+    /// Mark a claimed sequence number complete and advance the visible
+    /// watermark over the contiguous completed prefix. Sequence numbers are
+    /// claimed under commit_mu but applied (WAL append, memtable insert)
+    /// afterwards and possibly out of order, so visible_seq must be a
+    /// watermark, not a maximum: publishing seq 11 while seq 10 is still in
+    /// flight would let a snapshot at 11 gain write 10 retroactively.
+    /// Every claimed seq reaches here exactly once, on success after the
+    /// memtable insert and on error from the commit wrappers, so a burned
+    /// seq never stalls the watermark.
+    pub(crate) fn complete_seq(&self, seq: u64) {
+        let mut done = self.visible_done.lock();
         let mut cur = self.visible_seq.load(AtomOrd::Acquire);
-        while seq > cur {
-            match self.visible_seq.compare_exchange_weak(
-                cur,
-                seq,
-                AtomOrd::AcqRel,
-                AtomOrd::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+        if seq <= cur {
+            return;
         }
+        if seq > cur + 1 {
+            done.insert(seq);
+            return;
+        }
+        cur = seq;
+        while done.remove(&(cur + 1)) {
+            cur += 1;
+        }
+        self.visible_seq.store(cur, AtomOrd::Release);
     }
 
     pub(crate) fn flush_oldest(self: &Arc<Self>) {
@@ -210,10 +246,13 @@ impl DbInner {
                 (oldest, self.next_file_id())
             };
 
-            if let Err(e) = self.write_sst(&name, &oldest) {
-                eprintln!("faze: flush {}: {}", name, e);
-                return;
-            }
+            let drops = match self.write_sst(&name, &oldest) {
+                Ok(drops) => drops,
+                Err(e) => {
+                    eprintln!("faze: flush {}: {}", name, e);
+                    return;
+                }
+            };
 
             let pending = {
                 let mut st = self.mu.write();
@@ -227,6 +266,9 @@ impl DbInner {
                 }
                 !st.imms.is_empty() || st.mem.size_bytes() > 0
             };
+            // The new SST set is durable in the manifest; only now may the
+            // shadowed versions' vlog references be dropped.
+            self.apply_vlog_drops(&drops);
 
             if !pending {
                 // Same rule as the checkpoint barrier: a WAL truncation may
@@ -234,7 +276,7 @@ impl DbInner {
                 // Between the pending check above and this call a commit can
                 // append a new record, so only truncate when no writer holds
                 // the barrier; otherwise the next drain retries.
-                if self.ckpt_mu.try_write().is_some() {
+                if let Some(_bar) = self.ckpt_mu.try_write() {
                     self.wal_bytes_est.store(0, AtomOrd::Relaxed);
                     let w_opt = self.wal.read();
                     if let Some(ref w) = *w_opt {
@@ -296,7 +338,7 @@ impl DbInner {
             let Some(oldest) = oldest else {
                 break;
             };
-            self.write_sst(&name, &oldest)?;
+            let drops = self.write_sst(&name, &oldest)?;
             {
                 let mut st = self.mu.write();
                 if let Some(pos) = st.imms.iter().position(|m| Arc::ptr_eq(m, &oldest)) {
@@ -305,6 +347,7 @@ impl DbInner {
                 st.levels[0].insert(0, name.clone());
                 self.save_manifest_locked(&mut st)?;
             }
+            self.apply_vlog_drops(&drops);
         }
         {
             let mut st = self.mu.write();
@@ -320,7 +363,11 @@ impl DbInner {
         Ok(())
     }
 
-    pub(crate) fn write_sst(self: &Arc<Self>, name: &str, m: &Memtable) -> Result<()> {
+    /// Write a memtable out as one SST. Returns the vlog references held by
+    /// shadowed older versions that were not written; the caller applies
+    /// them with apply_vlog_drops only after the manifest save that makes
+    /// this SST part of the durable live set.
+    pub(crate) fn write_sst(self: &Arc<Self>, name: &str, m: &Memtable) -> Result<Vec<VLogPtr>> {
         let path = self.opts.dir.join(name);
         let mut w = sst::Writer::create(&path, self.opts.block_size, self.enc.as_deref())?;
         let min_snap = self.min_active_seq();
@@ -329,6 +376,7 @@ impl DbInner {
         let mut have_prev = false;
         let mut prev_seq = 0u64;
         let mut drop_rest = false;
+        let mut drops: Vec<VLogPtr> = Vec::new();
         while it.advance() {
             let e = it.entry();
             if !have_prev || e.key != prev.as_slice() {
@@ -339,7 +387,7 @@ impl DbInner {
                 drop_rest = false;
             } else {
                 if drop_rest || prev_seq <= min_snap {
-                    self.drop_vlog_ref_entry(e.kind, e.value);
+                    Self::collect_vlog_drop(e.kind, e.value, &mut drops);
                     drop_rest = true;
                     continue;
                 }
@@ -348,7 +396,8 @@ impl DbInner {
             w.add(e);
         }
         w.finish()?;
-        crate::vlog::sync_dir(&self.opts.dir)
+        crate::vlog::sync_dir(&self.opts.dir)?;
+        Ok(drops)
     }
 
     pub(crate) fn save_manifest_locked(&self, st: &mut DbState) -> Result<()> {

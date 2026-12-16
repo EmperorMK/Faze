@@ -1,6 +1,23 @@
 # Changelog
 
-## 1.2.0 (2026-11-15)
+## Rust crate 0.2.0 (current)
+
+Faze was rewritten in Rust. The crate in this repository is version
+0.2.0 (`Cargo.toml`); the entries below it, up to 1.2.0, describe the
+original Go implementation and are kept as history. Go API names,
+paths (`cmd/`, `internal/`), and measurements in those entries refer
+to the Go version, not the Rust crate.
+
+The Rust engine carries the same design: leveled LSM with an arena
+skiplist memtable, WAL v4 with group commit, SST v4 (reads v1 to v4)
+with CRC32C checksums and Bloom filters, WiscKey-style value log,
+optimistic transactions and snapshots, native streams, prefix
+retention rules, typed query layer, and AES-256-GCM envelope
+encryption at rest. Interfaces: Rust library, `faze` CLI,
+`faze-server` (RESP2), `faze-mcp` (MCP over stdio), `killstorm`
+crash harness, and a C ABI in `cdylib/`.
+
+## 1.2.0 (2026-11-15, Go implementation)
 - Added `DB.Has(key)` for existence checks: it walks mem/immutable/L0/deeper levels and stops at the winning entry's header, with no value copy and no value-log deref (a vlog pointer proves existence). faze-server's EXISTS/SETNX/DEL path (`keyExists`) now uses it instead of `Get`. Benched on 100k keys: Has ~2.9-3.0 us/op, 21-22 B/op, 2 allocs/op vs Get 3.0-3.5 us/op, 28 B/op, 2 allocs/op.
 
 - wal: default pending-buffer cap 32 -> 4 MiB (SetFlushThreshold still lifts it to twice its threshold); buffers parked for reuse are capped (256 KiB, or twice the flush threshold in buffered mode) so RAM snaps back after a burst instead of holding an oversized scratch until close; the per-cycle group-commit slice is reused; ReplayEach streams the log record by record during Open and Recover so a large WAL never materializes in RAM (Replay stays as the materializing wrapper for tests and Verify)

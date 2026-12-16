@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::io::AsRawFd;
@@ -315,6 +315,10 @@ pub(crate) struct DbInner {
 
     pub(crate) seq: AtomicU64,
     pub(crate) visible_seq: AtomicU64,
+    /// Sequence numbers that completed ahead of the visible watermark
+    /// (a lower seq is still in flight). Drained as the gap closes; empty
+    /// in the common in-order case. See DbInner::complete_seq.
+    pub(crate) visible_done: Mutex<BTreeSet<u64>>,
     pub(crate) commit_mu: Mutex<CommitState>,
     pub(crate) applying: AtomicI64,
     pub(crate) compact_lock: Mutex<()>,
@@ -607,6 +611,7 @@ impl DB {
             wal: RwLock::new(Some(Arc::new(w))),
             seq: AtomicU64::new(max_seq + 1),
             visible_seq: AtomicU64::new(max_seq),
+            visible_done: Mutex::new(BTreeSet::new()),
             commit_mu: Mutex::new(CommitState {
                 conflicts: FxHashMap::default(),
                 conflict_max_seq: 0,
@@ -1595,45 +1600,70 @@ impl DbInner {
         }
     }
 
-    pub(crate) fn drop_vlog_ref(&self, p: VLogPtr) {
+    /// Record that an entry being shadowed or expired by flush/compaction
+    /// held a vlog reference. The decrement is only collected here; callers
+    /// apply it with apply_vlog_drops after the manifest save that makes
+    /// the new SST set durable. Dropping earlier could unlink a vlog file
+    /// that the still-live SSTs (or a retry of the same flush/compaction)
+    /// still point into. A count leaked by an error path is safe; a lost
+    /// live reference is not.
+    pub(crate) fn collect_vlog_drop(kind: u8, val: &[u8], drops: &mut Vec<VLogPtr>) {
+        if kind == KIND_VPUT && val.len() == 16 {
+            if let Some(p) = VLogPtr::parse(val) {
+                drops.push(p);
+            }
+        }
+    }
+
+    /// Apply collected vlog reference drops in one state-lock acquisition,
+    /// deleting files whose live count reaches zero (the active file is
+    /// kept at zero for retry_vlog_deletes to reclaim after it rolls).
+    pub(crate) fn apply_vlog_drops(&self, drops: &[VLogPtr]) {
+        if drops.is_empty() {
+            return;
+        }
+        let mut dec: HashMap<u32, i64> = HashMap::new();
+        for p in drops {
+            *dec.entry(p.fid).or_insert(0) += p.len as i64;
+        }
+        let mut to_delete: Vec<u32> = Vec::new();
         {
             let mut st = self.mu.write();
             let Some(ref mut live_map) = st.vlog_live else {
                 return;
             };
-            let Some(&live) = live_map.get(&p.fid) else {
-                return;
-            };
-            let new_live = live - p.len as i64;
-            if new_live > 0 {
-                live_map.insert(p.fid, new_live);
-                return;
-            }
             let active = self.vlog.as_ref().map(|v| v.active()).unwrap_or(0);
-            if p.fid == active {
-                live_map.insert(p.fid, 0);
-                return;
+            for (fid, d) in dec {
+                let Some(&live) = live_map.get(&fid) else {
+                    continue;
+                };
+                let new_live = live - d;
+                if new_live > 0 {
+                    live_map.insert(fid, new_live);
+                } else if fid == active {
+                    live_map.insert(fid, 0);
+                } else {
+                    live_map.remove(&fid);
+                    to_delete.push(fid);
+                }
             }
-            live_map.remove(&p.fid);
         }
         let Some(ref vl) = self.vlog else {
             return;
         };
-        if let Err(e) = vl.delete(p.fid) {
-            eprintln!("faze: vlog delete {}: {}", p.fid, e);
-            let mut st = self.mu.write();
-            if let Some(ref mut live_map) = st.vlog_live {
-                live_map.insert(p.fid, 0);
+        for fid in to_delete {
+            if let Err(e) = vl.delete(fid) {
+                eprintln!("faze: vlog delete {}: {}", fid, e);
+                let mut st = self.mu.write();
+                if let Some(ref mut live_map) = st.vlog_live {
+                    live_map.insert(fid, 0);
+                }
             }
         }
     }
 
-    pub(crate) fn drop_vlog_ref_entry(&self, kind: u8, val: &[u8]) {
-        if kind == KIND_VPUT && val.len() == 16 {
-            if let Some(p) = VLogPtr::parse(val) {
-                self.drop_vlog_ref(p);
-            }
-        }
+    pub(crate) fn drop_vlog_ref(&self, p: VLogPtr) {
+        self.apply_vlog_drops(&[p]);
     }
 
     pub(crate) fn retry_vlog_deletes(&self) {

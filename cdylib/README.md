@@ -14,7 +14,8 @@ the memory, random reads tie at scale (both I/O-bound), durable puts tie
     cargo build --release
 
 Produces `target/release/libfaze_cdylib.so` (`.dylib` / `.dll` elsewhere).
-`.cargo/config.toml` sets `-C target-cpu=native`; drop it for portable builds.
+The repo-root `.cargo/config.toml` sets `-C target-cpu=native`; drop it
+for portable builds.
 
 ## API
 
@@ -27,11 +28,16 @@ Produces `target/release/libfaze_cdylib.so` (`.dylib` / `.dll` elsewhere).
 | `fz_delete(db, key, klen)` | 0 ok, -2 engine error, -3 panic |
 | `fz_keys_range(db, start, slen, end, elen, out_len)` | ranged keys, half-open [start, end) (end exclusive); NULL or empty bound = unbounded on that side; same u64 count + u32 length + bytes shape as fz_keys_collect; free with fz_free |
 | `fz_open_keyed(dir, no_sync, memtable_mb, key, klen)` | open with at-rest encryption; `key` is raw key material (>= 8 bytes, AES-256-GCM); NULL or empty key = unencrypted open, same as fz_open |
-| `fz_free(ptr, len)` | free a buffer returned by fz_keys_collect |
-| `fz_close(db)` | flush + close; 0 ok |
+| `fz_flush(db)` | checkpoint: flush memtables to SSTs and truncate the WAL; 0 ok |
+| `fz_free(ptr, len)` | free a buffer returned by fz_keys_collect or fz_keys_range |
+| `fz_close(db)` | flush + close; 0 ok. Do not use the handle afterwards |
 | `fz_noop()` | FFI overhead baseline |
 
-All functions are panic-safe (catch_unwind at the boundary).
+Panics are caught at the boundary (catch_unwind), but callers must
+still pass valid, non-null pointers: a null `dir`, handle, key, value,
+or `out_len` is undefined behavior, not an error return. Known
+limitation: `fz_close` does not yet reclaim the handle allocation, so
+repeated open/close cycles leak a small amount per cycle.
 
 ## Go/cgo usage
 
@@ -46,6 +52,7 @@ All functions are panic-safe (catch_unwind at the boundary).
     int   fz_delete(void* db, const uint8_t* key, size_t klen);
     uint8_t* fz_keys_range(void* db, const uint8_t* start, size_t slen, const uint8_t* end, size_t elen, size_t* out_len);
     void* fz_open_keyed(const char* dir, int no_sync, int memtable_mb, const uint8_t* key, size_t klen);
+    int   fz_flush(void* db);
     int   fz_close(void* db);
     void  fz_noop(void);
     */

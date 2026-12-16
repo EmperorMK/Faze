@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -110,7 +111,14 @@ pub fn write_manifest(dir: &Path, m: &Manifest, cfg: Option<&EncryptionConfig>) 
         b = hdr;
     }
     let tmp = dir.join(format!("{}.tmp", MANIFEST_NAME));
-    fs::write(&tmp, &b)?;
+    {
+        // Fsync the tmp file's contents before the rename: syncing only the
+        // directory afterwards can leave a renamed MANIFEST whose data never
+        // landed (zero-length or torn) after power loss.
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&b)?;
+        f.sync_all()?;
+    }
     fs::rename(&tmp, dir.join(MANIFEST_NAME))?;
     sync_dir(dir)
 }
