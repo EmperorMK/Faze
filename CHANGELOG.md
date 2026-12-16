@@ -1,5 +1,81 @@
 # Changelog
 
+## Rust crate 0.4.0 (2026-12-16)
+
+The remaining audit backlog, cleared. No on-disk format changes:
+existing stores, including encrypted v1 and v2, open unchanged
+with no migration.
+
+Engine safety:
+
+- `repair` only drops vlog live entries on definitive absence and
+  aborts on probe errors such as a wrong key, instead of inviting
+  garbage collection of live data.
+- The directory lock is taken before the manifest is read and
+  released only after WAL and vlog close; concurrent close waits
+  and returns the same result. Linux uses OFD locks, since POSIX
+  per-process locks let a same-process second open steal the lock.
+- `recover()` failure fails cleanly instead of bricking the DB.
+- CRC-valid but undecodable SST blocks error on point reads
+  instead of reading as misses; corrupt length headers in SST,
+  WAL, and vlog no longer size allocations.
+- Key, value, and batch sizes are validated before any write, so
+  oversize input is rejected instead of truncating.
+- WAL replay vlog accounting no longer double-counts
+  already-flushed records; live counts use plaintext units.
+- Bottom-level tombstone drop uses actual manifest levels, not
+  `opts.max_level`, so reopening with fewer levels cannot
+  resurrect deleted keys.
+- Compaction and flush failures surface in stats and logs with
+  backoff instead of stalling silently or hot-looping. API
+  change: `Stats` gained `flush_failures`,
+  `compaction_failures`, `last_flush_error`, and
+  `last_compaction_error` fields.
+- Snapshot, transaction, and iterator pin registration is atomic
+  with sequence capture.
+- Stream sweeps only match exact record-shaped keys,
+  `keep_newest` ranks by write age, huge `max_age` saturates
+  instead of expiring everything, and the stream marker is synced
+  and self-healing.
+- Backup and restore are staged and destination-safe: restore
+  refuses non-empty destinations and unexpected files instead of
+  clearing or merging.
+- Transaction iterator and scan reads are tracked: phantoms
+  conflict, and read-only transaction commit validates its reads
+  and can return `Conflict`.
+
+Surfaces:
+
+- C ABI: null checks everywhere, `fz_close` reclaims the handle,
+  `fz_destroy` added, and error kinds have distinct codes.
+- CLI: `verify`, `audit`, and `dump` exit 1 on failure in JSON
+  mode too; `restore` no longer opens `./faze-data`; extra
+  arguments and bad boolean flag values are usage errors.
+- RESP: `SETNX`, `DEL`, and `MSET` are atomic; `MGET` errors no
+  longer desync the connection; `CONFIG` requires auth and
+  `CONFIG SET` errors honestly; password comparison is
+  constant-time; `RESET` clears auth; `HELLO` is Redis-shaped;
+  the fabricated `rust_version` is removed from `INFO`; `SCAN`
+  uses a linear key-based cursor.
+- MCP: scan and query limits are enforced during iteration with
+  a `truncated` flag, stdin lines are capped, insert batches are
+  all-or-nothing, and a failed open is retried instead of cached.
+- Query: point plans evaluate residual predicates, decoding is
+  strict, and malformed rows are isolated instead of failing the
+  whole scan query.
+
+Behavior changes:
+
+- Empty values are real values on every path: `put` of an empty
+  value now stores it, where it previously deleted the key.
+  `delete` removes.
+- C ABI missing key returns -4, previously -2.
+- Restore refuses non-empty destinations.
+- Pre-auth `CONFIG` returns `NOAUTH`; only the `default` user is
+  accepted for `AUTH`.
+- MCP zero, fractional, or over-cap limits are errors.
+- CLI usage errors exit 2.
+
 ## Rust crate 0.3.0 (2026-12-16)
 
 A hardening release. Existing stores, including encrypted ones, open

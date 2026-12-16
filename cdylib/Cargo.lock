@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "faze"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "faze_cdylib"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "faze",
 ]

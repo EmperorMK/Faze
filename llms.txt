@@ -1,7 +1,7 @@
 # Faze
 
 A fast, disk-backed LSM key/value storage engine written from scratch in
-Rust (crate version 0.3.0). Single-process embedded storage: crash-safe
+Rust (crate version 0.4.0). Single-process embedded storage: crash-safe
 WAL with group commit, arena skiplist memtable, leveled SSTables with
 Bloom filters and a shared block cache, a WiscKey-style value log for
 large values, optimistic transactions, snapshots, native streams,
