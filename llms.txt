@@ -79,16 +79,21 @@ describe that version. This document describes the Rust crate.
   speaks RESP2, a 25-command Redis subset (PING, GET, SET, SETNX,
   MSET, MGET, DEL, EXISTS, KEYS, SCAN, INFO, AUTH, and friends).
   Unsupported classes (TTL, counters, pub/sub, MULTI, hashes, lists,
-  sets) return explicit errors. Keep it on localhost unless exposure
-  is deliberate: request parsing happens before authentication.
+  sets) return explicit errors. Parsing is bounded before auth:
+  64 KiB inline lines, at most 10,000 array elements, bulk args up
+  to 512 MiB read incrementally, 128 concurrent connections,
+  120-second socket timeouts. Keep it on localhost unless exposure
+  is deliberate.
 - At-rest encryption: `EncryptionConfig::new(material)` in Rust, or
   `--keyfile FILE` / `--keyenv VAR` on the binaries. Every newly
   written WAL, SST, MANIFEST, and vlog file is sealed AES-256-GCM
   under a per-file data key wrapped by the master key; the master key
-  never touches disk. Key material is hashed once with SHA-256 (no
-  salt, no stretching), so use high-entropy material, ideally 32
-  random bytes, not a memorable passphrase. If the named env var is
-  unset or empty the binaries open unencrypted, so verify it is set.
+  never touches disk. The master key is derived with
+  PBKDF2-HMAC-SHA256 (600,000 iterations) under a random salt in
+  the v2 header; legacy v1 headers still open and upgrade file by
+  file. Explicit --keyenv naming an unset or empty variable is a
+  startup error; only the unset FAZE_MASTER_KEY default means
+  unencrypted, and --keyenv "" disables explicitly.
   Opening without the key fails Encrypted, the wrong key WrongKey.
   A plaintext store opened with a key keeps old files plaintext and
   seals new ones; backups carry their source's encryption state.

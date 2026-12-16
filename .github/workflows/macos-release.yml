@@ -1,0 +1,101 @@
+name: macOS release builds
+
+# Builds the macOS tarballs in the exact shape the installer and the
+# releases manifest expect: faze-<version>-macos-<arch>.tar.gz containing
+# faze-macos-<arch>, faze-mcp-macos-<arch>, and faze-server-macos-<arch>.
+# Both architectures build on one Apple silicon runner; the x86_64 target
+# is a plain Rust cross-compile since every dependency is pure Rust.
+# Run it manually for a version, or push a v<version> tag. The tarballs
+# land as workflow artifacts, ready to upload beside the Linux builds.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, without the v prefix"
+        required: true
+        default: "0.3.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            target: aarch64-apple-darwin
+            native: true
+          - platform: macos-amd64
+            target: x86_64-apple-darwin
+            native: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and check version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$version" != "$crate_version" ]; then
+            echo "Requested $version but Cargo.toml says $crate_version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Add Rust target
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Build
+        run: >
+          cargo build --release --locked
+          --target "${{ matrix.target }}"
+          --bin faze --bin faze-mcp --bin faze-server
+
+      - name: Package
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          platform="${{ matrix.platform }}"
+          stage="$(mktemp -d)"
+          for bin in faze faze-mcp faze-server; do
+            cp "target/${{ matrix.target }}/release/${bin}" "${stage}/${bin}-${platform}"
+            strip "${stage}/${bin}-${platform}"
+            file "${stage}/${bin}-${platform}"
+          done
+          tar -czf "faze-${version}-${platform}.tar.gz" -C "$stage" \
+            "faze-${platform}" "faze-mcp-${platform}" "faze-server-${platform}"
+          shasum -a 256 "faze-${version}-${platform}.tar.gz" \
+            > "faze-${version}-${platform}.tar.gz.sha256"
+          cat "faze-${version}-${platform}.tar.gz.sha256"
+
+      - name: Smoke test native build
+        if: matrix.native
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          platform="${{ matrix.platform }}"
+          work="$(mktemp -d)"
+          tar -xzf "faze-${version}-${platform}.tar.gz" -C "$work"
+          "$work/faze-${platform}" --dir "$work/db" put smoke ok
+          test "$("$work/faze-${platform}" --dir "$work/db" get smoke)" = "ok"
+          "$work/faze-${platform}" --dir "$work/db" verify
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: faze-${{ steps.version.outputs.version }}-${{ matrix.platform }}
+          path: |
+            faze-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz
+            faze-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+          if-no-files-found: error

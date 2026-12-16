@@ -47,6 +47,7 @@ struct CliFlags {
     profile: String,
     keyfile: String,
     keyenv: String,
+    keyenv_explicit: bool,
     password: String,
 }
 
@@ -58,6 +59,7 @@ fn parse_flags() -> CliFlags {
         profile: String::new(),
         keyfile: String::new(),
         keyenv: "FAZE_MASTER_KEY".to_string(),
+        keyenv_explicit: false,
         password: String::new(),
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -99,7 +101,10 @@ fn parse_flags() -> CliFlags {
                     "addr" => cfg.addr = val,
                     "profile" => cfg.profile = val,
                     "keyfile" => cfg.keyfile = val,
-                    "keyenv" => cfg.keyenv = val,
+                    "keyenv" => {
+                        cfg.keyenv = val;
+                        cfg.keyenv_explicit = true;
+                    }
                     "password" => cfg.password = val,
                     _ => unreachable!(),
                 }
@@ -113,7 +118,11 @@ fn parse_flags() -> CliFlags {
 
 fn main() {
     let flags = parse_flags();
-    let enc_cfg = match load_encryption_key(&flags.keyfile, &flags.keyenv) {
+    let enc_cfg = match load_encryption_key(
+        &flags.keyfile,
+        &flags.keyenv,
+        flags.keyenv_explicit,
+    ) {
         Ok(c) => c,
         Err(e) => fatal(e),
     };
@@ -171,7 +180,9 @@ fn main() {
         });
     }
 
-    let _ = srv.serve(lis);
+    if let Err(e) = srv.serve(lis) {
+        fatal(e);
+    }
     if let Err(e) = database.close() {
         fatal(e);
     }

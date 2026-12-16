@@ -961,7 +961,7 @@ impl DbInner {
             return Err(FazeError::Closed);
         }
         let t = Txn::new(self.arc_self());
-        t.delete(key);
+        t.delete(key)?;
         t.commit()
     }
 

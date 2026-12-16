@@ -35,6 +35,12 @@ impl Snapshot {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Vec<u8>> {
+        // After release the pin is gone and compaction may drop the
+        // versions this snapshot would read, so reading on would
+        // silently return unpinned results. Error instead.
+        if self.released.load(AtomOrd::Acquire) {
+            return Err(FazeError::Closed);
+        }
         match self.db.get_value_only(key, self.seq)? {
             Some(v) => Ok(v),
             None => Err(FazeError::NotFound),
@@ -42,6 +48,9 @@ impl Snapshot {
     }
 
     pub fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<Entry>> {
+        if self.released.load(AtomOrd::Acquire) {
+            return Err(FazeError::Closed);
+        }
         self.db.scan_range(start, end, self.seq)
     }
 

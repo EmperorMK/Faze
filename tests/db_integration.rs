@@ -59,13 +59,13 @@ fn test_has_and_keys_only_and_sorted_bounds() {
     // Iterator & Transaction Get
     let tx = d.new_txn();
     assert!(tx.get(b"nope").unwrap_err().is_not_found());
-    tx.set(b"sk0015", b"ov");
+    tx.set(b"sk0015", b"ov").unwrap();
     assert_eq!(tx.get(b"sk0015").unwrap(), b"ov");
-    tx.delete(b"sk0016");
+    tx.delete(b"sk0016").unwrap();
     assert!(tx.get(b"sk0016").unwrap_err().is_not_found());
 
     {
-        let mut it = tx.iterator(Some(b"sk0014"), Some(b"sk0018"));
+        let mut it = tx.iterator(Some(b"sk0014"), Some(b"sk0018")).unwrap();
         let mut got = Vec::new();
         while it.next() {
             let e = it.entry().unwrap();
@@ -81,7 +81,7 @@ fn test_has_and_keys_only_and_sorted_bounds() {
             ]
         );
     }
-    tx.rollback();
+    tx.rollback().unwrap();
     d.close().unwrap();
 }
 
@@ -134,8 +134,8 @@ fn test_flush_compaction_snapshot_occ_backup_concurrency() {
     let t2 = d.new_txn();
     assert_eq!(t1.get(b"k000002").unwrap(), b"newer");
     assert_eq!(t2.get(b"k000002").unwrap(), b"newer");
-    t1.set(b"k000002", b"t1");
-    t2.set(b"k000002", b"t2");
+    t1.set(b"k000002", b"t1").unwrap();
+    t2.set(b"k000002", b"t2").unwrap();
     t1.commit().unwrap();
     assert!(t2.commit().unwrap_err().is_conflict());
 

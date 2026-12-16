@@ -2,6 +2,15 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 const MAX_INLINE: usize = 64 * 1024;
+/// Cap on array elements in one command. Real Redis clients send a
+/// handful of arguments per command; even a wide MGET or MSET stays
+/// far below this. The cap exists so a claimed count can never drive
+/// an allocation: the parts vector grows only as arguments arrive.
+pub const MAX_ARRAY_LEN: usize = 10_000;
+/// Cap on one bulk argument, matching Redis's proto-max-bulk-len
+/// default. The bytes are read incrementally, so memory grows only
+/// with bytes actually received, never with the claimed length.
+pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct RespError {
@@ -49,14 +58,14 @@ pub fn read_command<R: Read>(r: &mut BufReader<R>) -> io::Result<ReadResult> {
         b'*' => {
             let s = std::str::from_utf8(&line[1..])
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "resp: invalid utf8"))?;
-            let n = parse_len(s, "*")?;
+            let n = parse_len(s, "*", MAX_ARRAY_LEN)?;
             if n <= 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "resp: empty command array",
                 ));
             }
-            let mut parts = Vec::with_capacity(n as usize);
+            let mut parts = Vec::with_capacity((n as usize).min(64));
             for _ in 0..n {
                 parts.push(read_bulk_arg(r)?);
             }
@@ -108,39 +117,80 @@ fn read_bulk_arg<R: Read>(r: &mut BufReader<R>) -> io::Result<Vec<u8>> {
     }
     let s = std::str::from_utf8(&line[1..])
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "resp: invalid utf8"))?;
-    let n = parse_len(s, "$")?;
+    let n = parse_len(s, "$", MAX_BULK_LEN)?;
     if n < 0 {
         return Ok(Vec::new());
     }
     let len = n as usize;
-    let mut b = vec![0u8; len + 2];
-    r.read_exact(&mut b).map_err(|e| {
+    // Read incrementally in bounded chunks: allocation tracks bytes
+    // received, so a huge claimed length with no payload behind it
+    // costs nothing but the connection's read timeout.
+    let mut b: Vec<u8> = Vec::with_capacity(len.min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    while b.len() < len {
+        let want = (len - b.len()).min(chunk.len());
+        r.read_exact(&mut chunk[..want]).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("resp: short bulk string: {}", e),
+            )
+        })?;
+        b.extend_from_slice(&chunk[..want]);
+    }
+    let mut crlf = [0u8; 2];
+    r.read_exact(&mut crlf).map_err(|e| {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!("resp: short bulk string: {}", e),
         )
     })?;
-    if b[len] != b'\r' || b[len + 1] != b'\n' {
+    if crlf != *b"\r\n" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "resp: bulk string not CRLF-terminated",
         ));
     }
-    b.truncate(len);
     Ok(b)
 }
 
+/// Read one CRLF-terminated line, enforcing the cap while reading:
+/// the buffer never grows past max, so an unterminated line cannot
+/// exhaust memory before the check fires.
 fn read_line<R: Read>(r: &mut BufReader<R>, max: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    let n = r.read_until(b'\n', &mut line)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if line.len() > max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("resp: inline command exceeds {} bytes", max),
-        ));
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        match buf.iter().position(|&c| c == b'\n') {
+            Some(pos) => {
+                let take = pos + 1;
+                if line.len() + take > max {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("resp: inline command exceeds {} bytes", max),
+                    ));
+                }
+                line.extend_from_slice(&buf[..take]);
+                r.consume(take);
+                break;
+            }
+            None => {
+                if line.len() + buf.len() > max {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("resp: inline command exceeds {} bytes", max),
+                    ));
+                }
+                line.extend_from_slice(buf);
+                let n = buf.len();
+                r.consume(n);
+            }
+        }
     }
     if line.len() < 2 || line[line.len() - 2] != b'\r' || line[line.len() - 1] != b'\n' {
         return Err(io::Error::new(
@@ -152,7 +202,7 @@ fn read_line<R: Read>(r: &mut BufReader<R>, max: usize) -> io::Result<Option<Vec
     Ok(Some(line))
 }
 
-fn parse_len(s: &str, kind: &str) -> io::Result<isize> {
+fn parse_len(s: &str, kind: &str, cap: usize) -> io::Result<isize> {
     if s.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -160,19 +210,23 @@ fn parse_len(s: &str, kind: &str) -> io::Result<isize> {
         ));
     }
     let bytes = s.as_bytes();
-    let mut n: isize = 0;
+    let mut n: usize = 0;
     let mut neg = false;
+    let mut digits = 0usize;
     for (i, &c) in bytes.iter().enumerate() {
         if c == b'-' && i == 0 {
             neg = true;
         } else if c.is_ascii_digit() {
-            n = n * 10 + (c - b'0') as isize;
-            if n > 512 * 1024 * 1024 {
+            digits += 1;
+            let d = (c - b'0') as usize;
+            // Reject past the cap before the multiply can overflow.
+            if n > cap.saturating_sub(d) / 10 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("resp: {} length too large", kind),
                 ));
             }
+            n = n * 10 + d;
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -180,16 +234,22 @@ fn parse_len(s: &str, kind: &str) -> io::Result<isize> {
             ));
         }
     }
-    if neg {
-        n = -n;
-    }
-    if kind == "*" && n < -1 {
+    if digits == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("resp: invalid array length {}", n),
+            format!("resp: invalid {} length {:?}", kind, s),
         ));
     }
-    Ok(n)
+    if neg {
+        if n > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("resp: invalid {} length -{}", kind, n),
+            ));
+        }
+        return Ok(-(n as isize));
+    }
+    Ok(n as isize)
 }
 
 #[inline]

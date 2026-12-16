@@ -1,8 +1,8 @@
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering as AtomOrd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomOrd};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::core::FazeError;
 use crate::db::DB;
@@ -10,6 +10,15 @@ use crate::resp::{self, Command, ReadResult};
 
 pub const VERSION: &str = "0.1.0";
 pub const COMMAND_COUNT: i64 = 25;
+/// Bound on simultaneous client connections. Past this, new
+/// connections get an error reply and are closed, so a connection
+/// flood cannot spawn unbounded threads.
+pub const MAX_CONNECTIONS: usize = 128;
+/// Per-read and per-write socket timeouts. A client that drips a
+/// partial command forever (slowloris) or never reads its replies
+/// is dropped after this long instead of holding a thread and its
+/// buffers indefinitely.
+pub const CONN_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Server {
     db: DB,
@@ -17,6 +26,7 @@ pub struct Server {
     dir: String,
     started: Instant,
     next_conn_id: AtomicU64,
+    active_conns: AtomicUsize,
 }
 
 struct ConnState {
@@ -33,25 +43,63 @@ impl Server {
             dir,
             started: Instant::now(),
             next_conn_id: AtomicU64::new(0),
+            active_conns: AtomicUsize::new(0),
         })
     }
 
     pub fn serve(self: &Arc<Self>, listener: TcpListener) -> io::Result<()> {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(conn) => {
+        loop {
+            match listener.accept() {
+                Ok((conn, _)) => {
+                    if self.active_conns.fetch_add(1, AtomOrd::AcqRel) >= MAX_CONNECTIONS {
+                        self.active_conns.fetch_sub(1, AtomOrd::AcqRel);
+                        let mut conn = conn;
+                        let _ = conn.set_write_timeout(Some(CONN_TIMEOUT));
+                        let _ = resp::write_error(
+                            &mut conn,
+                            "ERR",
+                            "max number of clients reached",
+                        );
+                        continue;
+                    }
                     let srv = Arc::clone(self);
                     let id = srv.next_conn_id.fetch_add(1, AtomOrd::Relaxed) + 1;
-                    std::thread::spawn(move || srv.handle(conn, id));
+                    std::thread::spawn(move || {
+                        srv.handle(conn, id);
+                        srv.active_conns.fetch_sub(1, AtomOrd::AcqRel);
+                    });
                 }
-                Err(_) => return Ok(()),
+                Err(e) => match e.kind() {
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => {
+                        continue;
+                    }
+                    _ => {
+                        // EMFILE/ENFILE: out of file descriptors, usually
+                        // a connection flood. Loud, brief backoff, keep
+                        // serving; existing connections will drain.
+                        if matches!(e.raw_os_error(), Some(24) | Some(23)) {
+                            eprintln!("faze-server: accept: {} (backing off)", e);
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        // EINVAL: the listener was shut down under us,
+                        // which is how the binary's signal handler stops
+                        // the server. That is a clean exit, not a failure.
+                        if e.raw_os_error() == Some(22) {
+                            return Ok(());
+                        }
+                        eprintln!("faze-server: accept: {}", e);
+                        return Err(e);
+                    }
+                },
             }
         }
-        Ok(())
     }
 
     pub fn handle(&self, conn: TcpStream, conn_id: u64) {
         let _ = conn.set_nodelay(true);
+        let _ = conn.set_read_timeout(Some(CONN_TIMEOUT));
+        let _ = conn.set_write_timeout(Some(CONN_TIMEOUT));
         let Ok(read_conn) = conn.try_clone() else {
             return;
         };
@@ -755,9 +803,23 @@ fn class_contains(mut body: &[u8], c: u8) -> bool {
     matched != neg
 }
 
+/// Resolve encryption key material from --keyfile / --keyenv.
+///
+/// Semantics that deployments rely on, kept explicit:
+/// - keyfile: exactly 32 bytes is raw key material; anything else
+///   must be valid UTF-8 text, trimmed. Non-UTF8 files of other
+///   lengths are rejected instead of being lossy-mangled into a
+///   different key than the operator wrote.
+/// - keyenv empty string: encryption disabled, even if explicit.
+/// - keyenv naming a set, non-empty variable: that value is the key.
+/// - keyenv unset or empty: an error when the operator passed
+///   --keyenv explicitly (a typo must not silently open plaintext),
+///   and unencrypted when it is merely the FAZE_MASTER_KEY default
+///   nobody set.
 pub fn load_encryption_key(
     keyfile: &str,
     keyenv: &str,
+    keyenv_explicit: bool,
 ) -> crate::core::Result<Option<Arc<crate::encrypt::EncryptionConfig>>> {
     let material: Option<Vec<u8>> = if !keyfile.is_empty() {
         let b = std::fs::read(keyfile)
@@ -765,12 +827,35 @@ pub fn load_encryption_key(
         if b.len() == 32 {
             Some(b)
         } else {
-            Some(String::from_utf8_lossy(&b).trim().as_bytes().to_vec())
+            let text = String::from_utf8(b).map_err(|_| {
+                FazeError::Other(
+                    "keyfile: not 32 raw bytes and not valid UTF-8 text".into(),
+                )
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(FazeError::Other("keyfile: empty".into()));
+            }
+            Some(trimmed.as_bytes().to_vec())
         }
     } else if !keyenv.is_empty() {
         match std::env::var(keyenv) {
             Ok(v) if !v.is_empty() => Some(v.into_bytes()),
-            _ => None,
+            Ok(_) | Err(std::env::VarError::NotPresent) => {
+                if keyenv_explicit {
+                    return Err(FazeError::Other(format!(
+                        "keyenv: environment variable {} is unset or empty; refusing to open unencrypted",
+                        keyenv
+                    )));
+                }
+                None
+            }
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(FazeError::Other(format!(
+                    "keyenv: environment variable {} is not valid UTF-8",
+                    keyenv
+                )));
+            }
         }
     } else {
         None

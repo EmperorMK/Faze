@@ -32,6 +32,7 @@ struct CliFlags {
     profile: String,
     keyfile: String,
     keyenv: String,
+    keyenv_explicit: bool,
 }
 
 fn parse_flags() -> CliFlags {
@@ -41,6 +42,7 @@ fn parse_flags() -> CliFlags {
         profile: String::new(),
         keyfile: String::new(),
         keyenv: "FAZE_MASTER_KEY".to_string(),
+        keyenv_explicit: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -79,7 +81,10 @@ fn parse_flags() -> CliFlags {
                     "dir" => cfg.dir = val,
                     "profile" => cfg.profile = val,
                     "keyfile" => cfg.keyfile = val,
-                    "keyenv" => cfg.keyenv = val,
+                    "keyenv" => {
+                        cfg.keyenv = val;
+                        cfg.keyenv_explicit = true;
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -667,7 +672,11 @@ fn call_tool(
 
 fn main() {
     let flags = parse_flags();
-    let enc_cfg = match load_encryption_key(&flags.keyfile, &flags.keyenv) {
+    let enc_cfg = match load_encryption_key(
+        &flags.keyfile,
+        &flags.keyenv,
+        flags.keyenv_explicit,
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("faze-mcp: {}", e);

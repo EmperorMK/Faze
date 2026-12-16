@@ -1193,3 +1193,311 @@ fn test_vlog_drops_not_applied_when_manifest_save_fails() {
     fs::remove_dir(dir.path().join("MANIFEST.tmp")).unwrap();
     d.close().unwrap();
 }
+
+#[test]
+fn test_sweep_delete_skips_keys_rewritten_after_scan() {
+    // Regression: retention/stream sweeps and delete_range scanned for
+    // keys, then tombstoned them in a fresh transaction with no
+    // recheck, deleting values rewritten after the scan. The delete
+    // is now conditional on the scanned version still being current.
+    let dir = TempDir::new().unwrap();
+    let d = open_test(dir.path(), Some(Options { no_sync: true, ..Default::default() }));
+    write_old(&d, "old\x00a", "stale-a", Duration::from_secs(48 * 3600));
+    write_old(&d, "old\x00b", "stale-b", Duration::from_secs(48 * 3600));
+    write_old(&d, "old\x00c", "stale-c", Duration::from_secs(48 * 3600));
+
+    // Scan phase, exactly as apply_retention does it: iterator pin
+    // held across the delete phase.
+    let inner = d.inner();
+    let mut it = crate::iterator::DbIterator::new_db(
+        Arc::clone(&inner),
+        Some(b"old\x00"),
+        Some(b"old\x01"),
+        true,
+    );
+    let scan_seq = it.seq();
+    let mut expired: Vec<Vec<u8>> = Vec::new();
+    while it.next() {
+        expired.push(it.entry().unwrap().key.to_vec());
+    }
+    assert_eq!(expired.len(), 3);
+
+    // A rewrite lands between scan and delete.
+    d.put(b"old\x00b", b"fresh-b").unwrap();
+
+    let n = inner.delete_keys_batch(&expired, scan_seq).unwrap();
+    drop(it);
+    assert_eq!(n, 2, "rewritten key must be skipped, rest deleted");
+    assert_eq!(d.get(b"old\x00b").unwrap(), b"fresh-b");
+    assert!(d.get(b"old\x00a").unwrap_err().is_not_found());
+    assert!(d.get(b"old\x00c").unwrap_err().is_not_found());
+
+    // Stream turns: rewriting a turn record after the sweep scan
+    // protects it the same way; untouched expired turns still go.
+    for i in 0..4 {
+        d.append(b"s1", format!("turn-{}", i).as_bytes()).unwrap();
+    }
+    let mut it = crate::iterator::DbIterator::new_db(Arc::clone(&inner), None, None, true);
+    let scan_seq = it.seq();
+    let mut turn_keys: Vec<Vec<u8>> = Vec::new();
+    while it.next() {
+        let e = it.entry().unwrap();
+        if e.key.starts_with(b"s1\xff\xffT") && !e.key.ends_with(&[0u8; 8]) {
+            turn_keys.push(e.key.to_vec());
+        }
+    }
+    assert_eq!(turn_keys.len(), 4);
+    let rewritten = turn_keys[0].clone();
+    d.put(&rewritten, b"turn-0-rewritten").unwrap();
+    let n = inner.delete_keys_batch(&turn_keys[..2], scan_seq).unwrap();
+    drop(it);
+    assert_eq!(n, 1);
+    assert_eq!(
+        d.read_turns(b"s1", 10).unwrap(),
+        vec![
+            b"turn-0-rewritten".to_vec(),
+            b"turn-2".to_vec(),
+            b"turn-3".to_vec()
+        ]
+    );
+
+    // A txn delete_range over a key rewritten after the txn began
+    // conflicts at commit instead of deleting the fresh value.
+    d.put(b"range\x00k", b"v1").unwrap();
+    let tx = d.new_txn();
+    tx.delete_range(Some(b"range\x00"), Some(b"range\x01")).unwrap();
+    d.put(b"range\x00k", b"v2").unwrap();
+    assert!(tx.commit().unwrap_err().is_conflict());
+    assert_eq!(d.get(b"range\x00k").unwrap(), b"v2");
+    d.close().unwrap();
+}
+
+#[test]
+fn test_finished_txn_and_snapshot_reject_further_use() {
+    // Regression: a conflicting commit drained the write set and left
+    // the txn open, so a second commit returned Ok having applied
+    // nothing. A finished txn now errors on every further operation.
+    let dir = TempDir::new().unwrap();
+    let d = open_test(dir.path(), Some(Options { no_sync: true, ..Default::default() }));
+    d.put(b"k", b"v0").unwrap();
+
+    let t1 = d.new_txn();
+    let t2 = d.new_txn();
+    t1.set(b"k", b"v1").unwrap();
+    t2.set(b"k", b"v2").unwrap();
+    t1.commit().unwrap();
+    assert!(t2.commit().unwrap_err().is_conflict());
+    // Retry: still an error, and v2 was never applied.
+    assert!(t2.commit().unwrap_err().is_conflict());
+    assert_eq!(d.get(b"k").unwrap(), b"v1");
+    assert!(t2.get(b"k").unwrap_err().is_closed());
+    assert!(t2.scan(None, None).unwrap_err().is_closed());
+    assert!(t2.set(b"k", b"v3").unwrap_err().is_closed());
+    assert!(t2.delete(b"k").unwrap_err().is_closed());
+    assert!(t2.iterator(None, None).err().unwrap().is_closed());
+    assert!(t2.rollback().unwrap_err().is_closed());
+    assert_eq!(d.get(b"k").unwrap(), b"v1");
+
+    // Use after successful commit.
+    assert!(t1.commit().unwrap_err().is_closed());
+    assert!(t1.get(b"k").unwrap_err().is_closed());
+    assert!(t1.set(b"k", b"x").unwrap_err().is_closed());
+    assert!(t1.rollback().unwrap_err().is_closed());
+
+    // Use after rollback.
+    let t3 = d.new_txn();
+    t3.set(b"k", b"v3").unwrap();
+    t3.rollback().unwrap();
+    assert!(t3.commit().unwrap_err().is_closed());
+    assert!(t3.get(b"k").unwrap_err().is_closed());
+    assert!(t3.rollback().unwrap_err().is_closed());
+    assert_eq!(d.get(b"k").unwrap(), b"v1");
+
+    // Snapshot after release: pin is gone, reads must error instead
+    // of silently reading unpinned.
+    let snap = d.new_snapshot();
+    assert_eq!(snap.get(b"k").unwrap(), b"v1");
+    snap.release();
+    assert!(snap.get(b"k").unwrap_err().is_closed());
+    assert!(snap.scan(None, None).unwrap_err().is_closed());
+    d.close().unwrap();
+}
+
+#[test]
+fn test_pbkdf2_vectors() {
+    let hex = |b: [u8; 32]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+    assert_eq!(
+        hex(crate::encrypt::pbkdf2_hmac_sha256(b"password", b"salt", 1)),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    );
+    assert_eq!(
+        hex(crate::encrypt::pbkdf2_hmac_sha256(b"password", b"salt", 2)),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    );
+    assert_eq!(
+        hex(crate::encrypt::pbkdf2_hmac_sha256(b"password", b"salt", 4096)),
+        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    );
+}
+
+fn dir_contains(dir: &std::path::Path, needle: &[u8]) -> bool {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .any(|e| {
+            fs::read(e.path())
+                .map(|b| b.windows(needle.len()).any(|w| w == needle))
+                .unwrap_or(false)
+        })
+}
+
+#[test]
+fn test_legacy_encrypted_store_opens_and_upgrades() {
+    // Compatibility proof: a store written with v1 headers (single
+    // SHA-256 derivation, deterministic key_id) opens with the new
+    // code, reads correctly, accepts new v2 writes alongside the
+    // legacy files, and reopens again. Wrong key and no key fail
+    // with the same error kinds as before.
+    let dir = TempDir::new().unwrap();
+    let material = b"legacy-passphrase-123";
+    let legacy_cfg = Arc::new(EncryptionConfig::legacy_for_test(material).unwrap());
+    let opts = Options {
+        no_sync: true,
+        value_log_threshold: 1024,
+        encryption: Some(legacy_cfg),
+        ..Default::default()
+    };
+    let d = open_test(dir.path(), Some(opts));
+    d.put(b"small", b"legacy-value").unwrap();
+    d.put(b"big", &vec![b'L'; 4096]).unwrap();
+    d.flush().unwrap();
+    d.put(b"wal-only", b"in-legacy-wal").unwrap();
+    d.close().unwrap();
+    assert!(
+        dir_contains(dir.path(), b"FZENCRT\x01"),
+        "fixture must actually contain v1 headers"
+    );
+    assert!(!dir_contains(dir.path(), b"FZENCRT\x02"));
+
+    // Wrong key and no key against the legacy store.
+    let wrong = Arc::new(EncryptionConfig::new(b"wrong-passphrase-456").unwrap());
+    let err = match DB::open(Options {
+        dir: dir.path().to_path_buf(),
+        encryption: Some(wrong),
+        ..Default::default()
+    }) {
+        Ok(d) => {
+            let _ = d.close();
+            panic!("wrong key opened legacy store");
+        }
+        Err(e) => e,
+    };
+    assert!(err.is_wrong_key(), "wrong key on legacy store: {}", err);
+    let err = match DB::open(Options {
+        dir: dir.path().to_path_buf(),
+        ..Default::default()
+    }) {
+        Ok(d) => {
+            let _ = d.close();
+            panic!("no key opened legacy store");
+        }
+        Err(e) => e,
+    };
+    assert!(err.is_encrypted(), "no key on legacy store: {}", err);
+
+    // Correct material through the new derivation path.
+    let cfg = Arc::new(EncryptionConfig::new(material).unwrap());
+    let d = open_test(
+        dir.path(),
+        Some(Options {
+            no_sync: true,
+            value_log_threshold: 1024,
+            encryption: Some(Arc::clone(&cfg)),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(d.get(b"small").unwrap(), b"legacy-value");
+    assert_eq!(d.get(b"big").unwrap(), vec![b'L'; 4096]);
+    assert_eq!(d.get(b"wal-only").unwrap(), b"in-legacy-wal");
+    // New writes land in v2 files next to the legacy ones.
+    d.put(b"new", b"v2-value").unwrap();
+    d.put(b"big", &vec![b'N'; 4096]).unwrap();
+    d.flush().unwrap();
+    d.close().unwrap();
+    assert!(dir_contains(dir.path(), b"FZENCRT\x02"));
+
+    let d = open_test(
+        dir.path(),
+        Some(Options {
+            no_sync: true,
+            value_log_threshold: 1024,
+            encryption: Some(cfg),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(d.get(b"small").unwrap(), b"legacy-value");
+    assert_eq!(d.get(b"big").unwrap(), vec![b'N'; 4096]);
+    assert_eq!(d.get(b"new").unwrap(), b"v2-value");
+    d.close().unwrap();
+}
+
+#[test]
+fn test_new_encryption_headers_carry_random_salt() {
+    let a = EncryptionConfig::new(b"same-passphrase-123").unwrap();
+    let b = EncryptionConfig::new(b"same-passphrase-123").unwrap();
+    let (_, hdr_a) = a.new_file(crate::encrypt::SCOPE_WAL).unwrap();
+    let (_, hdr_b) = b.new_file(crate::encrypt::SCOPE_WAL).unwrap();
+    assert_eq!(&hdr_a[..8], b"FZENCRT\x02");
+    assert_eq!(hdr_a.len(), crate::encrypt::FILE_HEADER_LEN);
+    // Iterations are stored, salt is random per config: same
+    // passphrase, different salts, so different master keys and no
+    // deterministic identifier to guess against.
+    assert_eq!(
+        u32::from_be_bytes(hdr_a[8..12].try_into().unwrap()),
+        crate::encrypt::PBKDF2_ITERATIONS
+    );
+    assert_ne!(&hdr_a[16..32], &hdr_b[16..32]);
+    // Each opens the other's header by deriving from its salt, and
+    // a wrong passphrase fails as WrongKey.
+    assert!(a.open_file(&hdr_b, crate::encrypt::SCOPE_WAL).is_ok());
+    let wrong = EncryptionConfig::new(b"other-passphrase-9").unwrap();
+    assert!(matches!(
+        wrong.open_file(&hdr_a, crate::encrypt::SCOPE_WAL),
+        Err(FazeError::WrongKey(_))
+    ));
+}
+
+#[test]
+fn test_load_encryption_key_strictness() {
+    use crate::server::load_encryption_key;
+    let var = "FAZE_TEST_KEYENV_STRICTNESS";
+    std::env::remove_var(var);
+    // Explicit --keyenv naming an unset variable fails loudly.
+    assert!(load_encryption_key("", var, true).is_err());
+    // The unset default still means unencrypted.
+    assert!(load_encryption_key("", var, false).unwrap().is_none());
+    // Explicit empty value disables, as documented.
+    assert!(load_encryption_key("", "", true).unwrap().is_none());
+    // Set and non-empty loads; set but empty is an explicit error.
+    std::env::set_var(var, "env-passphrase-123");
+    assert!(load_encryption_key("", var, true).unwrap().is_some());
+    std::env::set_var(var, "");
+    assert!(load_encryption_key("", var, true).is_err());
+    std::env::remove_var(var);
+
+    // Keyfile: non-UTF8 non-32-byte content is rejected, not mangled.
+    let dir = TempDir::new().unwrap();
+    let kf = dir.path().join("key.bin");
+    fs::write(&kf, [0xffu8; 16]).unwrap();
+    assert!(load_encryption_key(kf.to_str().unwrap(), "", false).is_err());
+    // Text keyfile with trailing newline still works.
+    fs::write(&kf, b"text-passphrase-123\n").unwrap();
+    assert!(load_encryption_key(kf.to_str().unwrap(), "", false)
+        .unwrap()
+        .is_some());
+    // Exactly 32 raw bytes works even when not UTF-8.
+    fs::write(&kf, [0xffu8; 32]).unwrap();
+    assert!(load_encryption_key(kf.to_str().unwrap(), "", false)
+        .unwrap()
+        .is_some());
+}

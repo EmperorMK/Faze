@@ -173,23 +173,28 @@ exactness, so a bound never excludes a valid row.
 A decision: with `EncryptionConfig` set (or `--keyfile` / `--keyenv` on
 the binaries), every newly written WAL, SST, MANIFEST, and vlog file is
 sealed with AES-256-GCM under a random per-file data key. The data key
-is wrapped by the master key in a 76-byte `FZENCRT\x01` header. Each
+is wrapped by the master key in a 92-byte `FZENCRT\x02` header. Each
 sealed unit binds its offset (and block kind, for SSTs) into the AEAD
 additional data, so ciphertext moved between positions fails
 authentication; per-file keys prevent relocation between files.
 
-- Key material of 8 bytes or more is hashed once with SHA-256 to derive
-  the master key. There is no salt and no key stretching, so use
-  high-entropy key material (ideally 32 random bytes), not a memorable
-  passphrase, until a proper KDF lands.
+- The master key is derived with PBKDF2-HMAC-SHA256 (600,000
+  iterations) under a random 16-byte salt stored in the header, so
+  the same passphrase yields different keys for different stores and
+  offline guessing pays the KDF cost per guess. Derivation happens
+  once per config and once per distinct salt opened, then is cached.
+  Legacy v1 headers (`FZENCRT\x01`, single SHA-256, deterministic
+  key_id) still open read-compatibly; new files are always v2, so an
+  existing encrypted store upgrades file by file with no migration.
 - Opening an encrypted database without a key fails with
   `FazeError::Encrypted`; the wrong key fails with `FazeError::WrongKey`.
 - Plaintext is never rewritten behind your back: opening a plaintext
   store with a key leaves old files readable as plaintext and seals new
   files. Backups preserve the encryption state of the source.
-- If the environment variable named by `--keyenv` is unset or empty, the
-  binaries open the database unencrypted. Make sure the variable is
-  actually set in deployments that require encryption.
+- Passing `--keyenv VAR` explicitly with VAR unset or empty is a
+  startup error, never a silent plaintext open. Only the unset
+  `FAZE_MASTER_KEY` default means unencrypted; `--keyenv ""`
+  disables encryption explicitly.
 
 ## On-disk format
 
@@ -211,8 +216,11 @@ authentication; per-file keys prevent relocation between files.
   directories.
 - RESP2 server (`faze-server`): a 25-command Redis subset for
   `redis-cli` and standard clients. Unsupported command classes return
-  explicit errors. Bind it to localhost unless you have thought about
-  exposure; authentication happens after request parsing.
+  explicit errors. Parsing is bounded before auth: 64 KiB inline
+  lines, at most 10,000 array elements, bulk arguments up to
+  512 MiB read incrementally as bytes arrive, 128 concurrent
+  connections, and 120-second socket timeouts. Bind it to localhost
+  unless you have thought about exposure.
 - MCP server (`faze-mcp`): newline-delimited JSON-RPC 2.0 over stdio,
   tools put/get/delete/scan/stats/verify/insert/query. Scan bounds are
   inclusive on both ends, matching `DB::scan`.
@@ -233,13 +241,9 @@ authentication; per-file keys prevent relocation between files.
 
 ## Known limitations
 
-An audit of this codebase (2026-12-16) confirmed several issues that are
-not yet fixed. The load-bearing ones:
-
-- Retention and stream sweeps can delete keys rewritten after their scan.
-- A failed `Txn::commit` can succeed as a no-op if called again.
-- The RESP parser allocates based on unauthenticated length headers, so
-  an exposed server can be memory-exhausted before auth.
-
-Treat this list as the fix queue, in roughly that order. Until it is
-cleared, faze is best used embedded, single-process, on a trusted host.
+The load-bearing findings from the 2026-12-16 audit (data-loss
+windows, sweep delete races, transaction retry semantics, RESP
+pre-auth allocation, passphrase KDF) are fixed. Remaining known
+issues from that audit are smaller: see the audit notes in the
+project history. Faze is still best used embedded, single-process,
+on a trusted host.

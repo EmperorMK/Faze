@@ -722,3 +722,104 @@ fn test_profiles_valid() {
         encrypt::MAGIC,
     );
 }
+
+#[test]
+fn test_resp_malformed_input_rejected_without_allocation() {
+    // Regression: the parser used to allocate from unauthenticated
+    // length headers (a single *536870912 array header requested
+    // capacity for 512M slots and aborted the process), buffer
+    // unterminated lines without bound, and zero-allocate the full
+    // claimed bulk length before any payload arrived.
+    let cases: Vec<Vec<u8>> = vec![
+        b"*536870912\r\n".to_vec(),          // huge array count
+        b"*10001\r\n".to_vec(),              // array count past cap
+        b"*-5\r\n".to_vec(),                 // invalid negative array
+        b"*2\r\n$-5\r\n".to_vec(),           // invalid negative bulk
+        b"*1\r\n$536870913\r\n".to_vec(),    // bulk past 512 MiB cap
+        b"*1\r\n$99999999999999999999\r\n".to_vec(), // overflowing length
+        b"*1\r\n$536870912\r\n".to_vec(),    // claimed bulk, no payload
+        b"*\r\n".to_vec(),                   // missing length
+        b"*-\r\n".to_vec(),                  // sign with no digits
+        vec![b'A'; 70 * 1024],               // unterminated line past cap
+    ];
+    for (i, wire) in cases.iter().enumerate() {
+        let mut br = BufReader::new(&wire[..]);
+        assert!(
+            read_command(&mut br).is_err(),
+            "case {} must be rejected: {:?}",
+            i,
+            String::from_utf8_lossy(&wire[..wire.len().min(32)])
+        );
+    }
+
+    // A legitimately large value still parses, and pipelining works.
+    let big = vec![b'x'; 1024 * 1024];
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1048576\r\n");
+    wire.extend_from_slice(&big);
+    wire.extend_from_slice(b"\r\n*1\r\n$4\r\nPING\r\n");
+    let mut br = BufReader::new(&wire[..]);
+    match read_command(&mut br).unwrap() {
+        ReadResult::Cmd(c) => {
+            assert_eq!(c.name, "SET");
+            assert_eq!(c.args[1], big);
+        }
+        ReadResult::Eof => panic!("unexpected eof"),
+    }
+    match read_command(&mut br).unwrap() {
+        ReadResult::Cmd(c) => assert_eq!(c.name, "PING"),
+        ReadResult::Eof => panic!("unexpected eof"),
+    }
+}
+
+#[test]
+fn test_server_survives_malformed_input() {
+    let dir = TempDir::new().unwrap();
+    let d = DB::open(Options {
+        dir: dir.path().to_path_buf(),
+        no_sync: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let srv = Server::new(d.clone(), String::new(), dir.path().display().to_string());
+    let lis = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = lis.local_addr().unwrap();
+    let srv_bg = Arc::clone(&srv);
+    std::thread::spawn(move || {
+        let _ = srv_bg.serve(lis);
+    });
+
+    // Attack connection: huge array header, then a claimed bulk with
+    // no payload. Each gets a protocol error and a closed connection.
+    for payload in [&b"*536870912\r\n"[..], &b"*1\r\n$536870912\r\n"[..]] {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut w = BufWriter::new(stream.try_clone().unwrap());
+        let mut r = BufReader::new(stream);
+        w.write_all(payload).unwrap();
+        w.flush().unwrap();
+        if payload.starts_with(b"*5") {
+            assert!(read_resp_line(&mut r).starts_with("-ERR"));
+        }
+        drop(w);
+        drop(r);
+    }
+
+    // Server is still alive and responsive on a fresh connection,
+    // including a normal pipelined session.
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut w = BufWriter::new(stream.try_clone().unwrap());
+    let mut r = BufReader::new(stream);
+    w.write_all(b"*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n*2\r\n$3\r\nGET\r\n$1\r\na\r\n")
+        .unwrap();
+    w.flush().unwrap();
+    assert_eq!(read_resp_line(&mut r), "+PONG");
+    assert_eq!(read_resp_line(&mut r), "+OK");
+    assert_eq!(read_resp_bulk(&mut r).unwrap(), b"1");
+    d.close().unwrap();
+}

@@ -86,9 +86,10 @@ honesty.
 - **Locked drawers.** With encryption turned on, every file on disk is
   sealed (AES-256-GCM) under your master key, which itself never
   touches disk. Open the database without the right key and it refuses
-  loudly rather than serving scrambled data. Use a proper random key,
-  not a memorable passphrase: the current key derivation is a single
-  hash, with no stretching to slow down guessing.
+  loudly rather than serving scrambled data. The key is stretched
+  with a deliberately slow derivation (600,000 rounds of hashing
+  under a random salt), so guessing a passphrase from a stolen file
+  is expensive; a proper random key is still best.
 - **Several writers can work without colliding.** A transaction is a
   group of changes that all land together or not at all, and if two
   writers try to change the same thing at the same moment, one gets a

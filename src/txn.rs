@@ -11,7 +11,15 @@ use crate::iterator::DbIterator;
 struct TxnInner {
     writes: FxHashMap<Vec<u8>, Entry>,
     reads: FxHashSet<Vec<u8>>,
+    /// Set once the transaction is finished: a commit attempt (successful
+    /// or not), a rollback, or a commit against a closed DB. A finished
+    /// transaction rejects every further operation instead of silently
+    /// doing nothing, so a retried commit can never report success for
+    /// writes that were never applied.
     done: bool,
+    /// The finishing commit failed with a conflict. Retrying commit
+    /// reports Conflict again (the original outcome) rather than Closed.
+    failed_conflict: bool,
 }
 
 pub struct Txn {
@@ -35,6 +43,7 @@ impl Txn {
                 writes: FxHashMap::default(),
                 reads: FxHashSet::default(),
                 done: false,
+                failed_conflict: false,
             }),
         }
     }
@@ -45,8 +54,32 @@ impl Txn {
         }
     }
 
+    /// Mark the transaction finished and release its snapshot pin.
+    fn finish(&self, failed_conflict: bool) {
+        {
+            let mut inner = self.inner.lock();
+            inner.done = true;
+            if failed_conflict {
+                inner.failed_conflict = true;
+            }
+            inner.writes.clear();
+            inner.reads.clear();
+        }
+        self.unregister();
+    }
+
+    fn check_open(&self) -> Result<()> {
+        if self.inner.lock().done {
+            return Err(FazeError::Closed);
+        }
+        if self.db.closed.load(AtomOrd::Acquire) {
+            return Err(FazeError::Closed);
+        }
+        Ok(())
+    }
+
     #[inline]
-    pub(crate) fn buffer(&self, key: &[u8], value: &[u8]) {
+    pub(crate) fn buffer(&self, key: &[u8], value: &[u8]) -> Result<()> {
         let kind = if value.is_empty() { KIND_TOMB } else { KIND_PUT };
         let e = Entry {
             key: key.to_vec(),
@@ -56,25 +89,27 @@ impl Txn {
             write_time: 0,
         };
         let mut inner = self.inner.lock();
+        if inner.done {
+            return Err(FazeError::Closed);
+        }
         if let Some(slot) = inner.writes.get_mut(key) {
             *slot = e;
         } else {
             inner.writes.insert(key.to_vec(), e);
         }
+        Ok(())
     }
 
-    pub fn set(&self, key: &[u8], value: &[u8]) {
-        self.buffer(key, value);
+    pub fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.buffer(key, value)
     }
 
-    pub fn delete(&self, key: &[u8]) {
-        self.buffer(key, &[]);
+    pub fn delete(&self, key: &[u8]) -> Result<()> {
+        self.buffer(key, &[])
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Vec<u8>> {
-        if self.db.closed.load(AtomOrd::Acquire) {
-            return Err(FazeError::Closed);
-        }
+        self.check_open()?;
         {
             let mut inner = self.inner.lock();
             if let Some(e) = inner.writes.get(key) {
@@ -104,6 +139,7 @@ impl Txn {
     }
 
     pub fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<Entry>> {
+        self.check_open()?;
         let base = self.db.scan_range(start, end, self.read_seq)?;
         let mut inner = self.inner.lock();
         let mut writes: Vec<Entry> = Vec::with_capacity(inner.writes.len());
@@ -165,7 +201,12 @@ impl Txn {
         Ok(out)
     }
 
-    pub fn iterator(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> DbIterator {
+    pub fn iterator(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> Result<DbIterator> {
+        self.check_open()?;
         let mut hide = FxHashSet::default();
         let mut overlay = Vec::new();
         {
@@ -188,29 +229,56 @@ impl Txn {
             }
         }
         overlay.sort_by(|a, b| a.key.cmp(&b.key));
-        DbIterator::new_txn(Arc::clone(&self.db), start, end, self.read_seq, overlay, hide)
+        Ok(DbIterator::new_txn(
+            Arc::clone(&self.db),
+            start,
+            end,
+            self.read_seq,
+            overlay,
+            hide,
+        ))
     }
 
-    pub fn delete_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) {
-        let mut it = self.iterator(start, end);
+    pub fn delete_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<()> {
+        let mut it = self.iterator(start, end)?;
         while it.next() {
             if let Some(e) = it.entry() {
-                self.buffer(e.key, &[]);
+                let key = e.key.to_vec();
+                self.buffer(&key, &[])?;
             }
         }
+        if let Some(e) = it.take_err() {
+            return Err(e);
+        }
+        Ok(())
     }
 
+    /// Commit the transaction. A commit attempt finishes the
+    /// transaction whether it succeeds or fails: the snapshot pin is
+    /// released on every path, and any later operation errors (a
+    /// retried commit after a conflict reports Conflict again, every
+    /// other use after finishing reports Closed). Nothing is applied
+    /// by a retried commit.
     pub fn commit(&self) -> Result<()> {
-        if self.db.closed.load(AtomOrd::Acquire) {
-            return Err(FazeError::Closed);
-        }
         let (mut entries, read_set) = {
             let mut inner = self.inner.lock();
             if inner.done {
+                return Err(if inner.failed_conflict {
+                    FazeError::Conflict
+                } else {
+                    FazeError::Closed
+                });
+            }
+            // From here the attempt owns the outcome: mark finished and
+            // drain before validation so no failure path can leave a
+            // half-open transaction behind.
+            inner.done = true;
+            if self.db.closed.load(AtomOrd::Acquire) {
+                drop(inner);
+                self.unregister();
                 return Err(FazeError::Closed);
             }
             if inner.writes.is_empty() {
-                inner.done = true;
                 drop(inner);
                 self.unregister();
                 return Ok(());
@@ -226,6 +294,8 @@ impl Txn {
             for e in &entries {
                 if let Some(&s) = cm.conflicts.get(e.key.as_slice()) {
                     if s > self.read_seq {
+                        drop(cm);
+                        self.finish(true);
                         return Err(FazeError::Conflict);
                     }
                 }
@@ -233,6 +303,8 @@ impl Txn {
             for k in &read_set {
                 if let Some(&s) = cm.conflicts.get(k.as_slice()) {
                     if s > self.read_seq {
+                        drop(cm);
+                        self.finish(true);
                         return Err(FazeError::Conflict);
                     }
                 }
@@ -266,22 +338,21 @@ impl Txn {
                     cm.conflicts.remove(k.as_slice());
                 }
             }
+            drop(cm);
+            self.finish(false);
             return Err(err);
         }
 
-        self.inner.lock().done = true;
-        self.unregister();
+        self.finish(false);
         Ok(())
     }
 
-    pub fn rollback(&self) {
-        {
-            let mut inner = self.inner.lock();
-            inner.done = true;
-            inner.writes.clear();
-            inner.reads.clear();
+    pub fn rollback(&self) -> Result<()> {
+        if self.inner.lock().done {
+            return Err(FazeError::Closed);
         }
-        self.unregister();
+        self.finish(false);
+        Ok(())
     }
 }
 

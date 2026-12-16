@@ -200,6 +200,14 @@ impl DbIterator {
         }
     }
 
+    /// The sequence this iterator reads at. Entries it yields have
+    /// seq <= this value, and its snapshot pin stays registered until
+    /// close/drop, which keeps conflict records for later writes
+    /// from being pruned. Conditional deletes key off this.
+    pub(crate) fn seq(&self) -> u64 {
+        self.at
+    }
+
     pub fn next(&mut self) -> bool {
         if self.err.is_some() || self.m.is_none() {
             self.cur_src = CurSource::None;

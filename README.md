@@ -148,7 +148,7 @@ fn main() -> faze::Result<()> {
 // Optimistic transaction
 let txn = db.new_txn();
 let cur = txn.get(b"counter")?;
-txn.set(b"counter", b"next");
+txn.set(b"counter", b"next")?;
 txn.commit()?; // returns Err(FazeError::Conflict) on concurrent read/write conflict
 
 // Point-in-time snapshot
@@ -287,9 +287,9 @@ Apply a preset with `opts.apply_profile(Profile::...)`, `opts.apply_profile_name
 
 ## Encryption at rest
 
-Enable encryption in Rust via `EncryptionConfig::new(material)` (raw bytes `>= 8` bytes; hashed once with SHA-256, no salt or stretching, to derive the master AES-256-GCM key, so use high-entropy material such as 32 random bytes rather than a memorable passphrase), or pass `--keyfile FILE` / `--keyenv VAR` (defaults to `FAZE_MASTER_KEY`) to `faze`, `faze-server`, and `faze-mcp`. If the named environment variable is unset or empty, the binaries open the database unencrypted, so verify it is actually set in deployments that require encryption.
+Enable encryption in Rust via `EncryptionConfig::new(material)` (raw bytes `>= 8` bytes; the master AES-256-GCM key is derived with PBKDF2-HMAC-SHA256, 600,000 iterations, under a random salt stored in each file header), or pass `--keyfile FILE` / `--keyenv VAR` (defaults to `FAZE_MASTER_KEY`) to `faze`, `faze-server`, and `faze-mcp`. Passing `--keyenv VAR` explicitly with VAR unset or empty is a startup error, never a silent plaintext open; only the unset default means unencrypted.
 
-- **Envelope Encryption**: Every newly written WAL, SST, MANIFEST, and vlog file receives a random 32-byte data encryption key (DEK) wrapped by the master key in a 76-byte `FZENCRT\x01` header.
+- **Envelope Encryption**: Every newly written WAL, SST, MANIFEST, and vlog file receives a random 32-byte data encryption key (DEK) wrapped by the master key in a 92-byte `FZENCRT\x02` header carrying the KDF salt and iteration count. Stores written with the legacy v1 header still open; new files upgrade them in place, no migration.
 - **Scoped Authentication**: Each encrypted unit binds its file scope and offset into the AEAD additional authenticated data (AAD), preventing ciphertext relocation across files or positions.
 - **Strict Key Errors**: Opening an encrypted database without a key fails with `FazeError::Encrypted`; opening with the wrong key fails with `FazeError::WrongKey`.
 - **Plaintext Migration & Backups**: Opening an existing plaintext store with a key leaves old files readable as plaintext while sealing all newly written files. Backups preserve the encryption state of the source store.

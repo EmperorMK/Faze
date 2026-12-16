@@ -4,12 +4,11 @@ use std::sync::atomic::Ordering as AtomOrd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::{FazeError, Result};
+use crate::core::{Entry, FazeError, Result, KIND_TOMB};
 use crate::db::{now_unix_nanos, DbInner};
 use crate::iterator::DbIterator;
 use crate::manifest::write_manifest;
 use crate::sst::Reader;
-use crate::txn::Txn;
 
 pub type GroupFn = Arc<dyn for<'a> Fn(&'a [u8]) -> &'a [u8] + Send + Sync>;
 
@@ -79,6 +78,11 @@ impl DbInner {
             end.as_deref(),
             true,
         );
+        // The iterator pin at scan_seq stays registered until the
+        // deletes below are done: that is what keeps conflict records
+        // for rewrites after the scan from being pruned before the
+        // conditional delete checks them.
+        let scan_seq = it.seq();
         let mut expired: Vec<Vec<u8>> = Vec::new();
         let mut ranked: Vec<Vec<u8>> = Vec::new();
         while it.next() {
@@ -94,7 +98,6 @@ impl DbInner {
         if let Some(e) = it.take_err() {
             return Err(e);
         }
-        drop(it);
 
         if rule.keep_newest > 0 {
             ranked.sort_unstable_by(|a, b| b.cmp(a));
@@ -115,7 +118,8 @@ impl DbInner {
         if expired.is_empty() {
             return Ok(());
         }
-        let n = self.delete_keys_batch(&expired)?;
+        let n = self.delete_keys_batch(&expired, scan_seq)?;
+        drop(it);
         self.logf(&format!(
             "retention: prefix {:?} expired {} key(s), deleted {}",
             String::from_utf8_lossy(&rule.prefix),
@@ -125,6 +129,12 @@ impl DbInner {
         Ok(())
     }
 
+    /// Delete every key in [start, end) as of the scan that finds
+    /// them. A key rewritten after the scan started is left alone:
+    /// the delete is conditional on the scanned version still being
+    /// current, so a concurrent fresh write is never tombstoned by
+    /// a range delete that began before it. Returns how many keys
+    /// were actually deleted.
     pub fn delete_range(
         self: &Arc<Self>,
         start: Option<&[u8]>,
@@ -134,20 +144,16 @@ impl DbInner {
             return Err(FazeError::Closed);
         }
         let mut it = DbIterator::new_db(Arc::clone(self), start, end, true);
+        let scan_seq = it.seq();
         let mut n = 0usize;
         let mut chunk: Vec<Vec<u8>> = Vec::new();
-        let max_batch = self.opts.max_batch_entries;
+        let max_batch = self.opts.max_batch_entries.max(1);
 
         while it.next() {
             if let Some(e) = it.entry() {
                 chunk.push(e.key.to_vec());
                 if chunk.len() >= max_batch {
-                    let t = Txn::new(Arc::clone(self));
-                    for k in &chunk {
-                        t.buffer(k, &[]);
-                    }
-                    t.commit()?;
-                    n += chunk.len();
+                    n += self.delete_keys_batch(&chunk, scan_seq)?;
                     chunk.clear();
                 }
             }
@@ -155,29 +161,87 @@ impl DbInner {
         if let Some(e) = it.take_err() {
             return Err(e);
         }
-        drop(it);
         if !chunk.is_empty() {
-            let t = Txn::new(Arc::clone(self));
-            for k in &chunk {
-                t.buffer(k, &[]);
-            }
-            t.commit()?;
-            n += chunk.len();
+            n += self.delete_keys_batch(&chunk, scan_seq)?;
         }
+        drop(it);
         self.maybe_compact();
         Ok(n)
     }
 
-    pub(crate) fn delete_keys_batch(self: &Arc<Self>, keys: &[Vec<u8>]) -> Result<usize> {
+    /// Tombstone keys, but only the versions that were current at
+    /// scan_seq. A key claimed by a write with seq > scan_seq (a
+    /// rewrite that landed or is still in flight after the scan
+    /// that selected the key) is skipped, not deleted, and the rest
+    /// of the batch still succeeds. The caller must hold a snapshot
+    /// pin at scan_seq across the call so conflict records for those
+    /// rewrites cannot be pruned before the check. Returns how many
+    /// keys were actually deleted.
+    pub(crate) fn delete_keys_batch(
+        self: &Arc<Self>,
+        keys: &[Vec<u8>],
+        scan_seq: u64,
+    ) -> Result<usize> {
         let mut n = 0usize;
-        let max_batch = self.opts.max_batch_entries;
+        let max_batch = self.opts.max_batch_entries.max(1);
         for chunk in keys.chunks(max_batch) {
-            let t = Txn::new(Arc::clone(self));
-            for k in chunk {
-                t.buffer(k, &[]);
+            let claimed = {
+                let mut cm = self.commit_mu.lock();
+                let live: Vec<&Vec<u8>> = chunk
+                    .iter()
+                    .filter(|k| {
+                        cm.conflicts
+                            .get(k.as_slice())
+                            .map_or(true, |&s| s <= scan_seq)
+                    })
+                    .collect();
+                if live.is_empty() {
+                    None
+                } else {
+                    let seq = self.seq.fetch_add(1, AtomOrd::AcqRel);
+                    let entries: Vec<Entry> = live
+                        .iter()
+                        .map(|k| Entry {
+                            key: (*k).clone(),
+                            value: Vec::new(),
+                            seq,
+                            kind: KIND_TOMB,
+                            write_time: 0,
+                        })
+                        .collect();
+                    self.prune_conflicts_locked(&mut cm);
+                    for e in &entries {
+                        if let Some(slot) = cm.conflicts.get_mut(e.key.as_slice()) {
+                            *slot = seq;
+                        } else {
+                            cm.conflicts.insert(e.key.as_slice().into(), seq);
+                        }
+                    }
+                    if seq > cm.conflict_max_seq {
+                        cm.conflict_max_seq = seq;
+                    }
+                    self.applying.fetch_add(1, AtomOrd::AcqRel);
+                    Some((entries, seq))
+                }
+            };
+            let Some((entries, seq)) = claimed else {
+                continue;
+            };
+            let count = entries.len();
+            let rollback_keys: Vec<Vec<u8>> =
+                entries.iter().map(|e| e.key.clone()).collect();
+            let res = self.commit_batch(entries, seq);
+            self.applying.fetch_sub(1, AtomOrd::AcqRel);
+            if let Err(err) = res {
+                let mut cm = self.commit_mu.lock();
+                for k in &rollback_keys {
+                    if cm.conflicts.get(k.as_slice()) == Some(&seq) {
+                        cm.conflicts.remove(k.as_slice());
+                    }
+                }
+                return Err(err);
             }
-            t.commit()?;
-            n += chunk.len();
+            n += count;
         }
         if n > 0 {
             self.maybe_compact();

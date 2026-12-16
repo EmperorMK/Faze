@@ -78,6 +78,7 @@ struct CliFlags {
     json_out: bool,
     keyfile: String,
     keyenv: String,
+    keyenv_explicit: bool,
     args: Vec<String>,
 }
 
@@ -89,6 +90,7 @@ fn parse_flags() -> CliFlags {
         json_out: false,
         keyfile: String::new(),
         keyenv: "FAZE_MASTER_KEY".to_string(),
+        keyenv_explicit: false,
         args: Vec::new(),
     };
 
@@ -138,7 +140,10 @@ fn parse_flags() -> CliFlags {
                     "dir" => cfg.dir = val,
                     "profile" => cfg.profile = val,
                     "keyfile" => cfg.keyfile = val,
-                    "keyenv" => cfg.keyenv = val,
+                    "keyenv" => {
+                        cfg.keyenv = val;
+                        cfg.keyenv_explicit = true;
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -235,7 +240,9 @@ fn run_demo(d: &DB) {
         Err(e) => fatal_err(e),
     };
     println!("txn read: {}", String::from_utf8_lossy(&v));
-    t.set(b"user:000007", b"value-7-updated");
+    if let Err(e) = t.set(b"user:000007", b"value-7-updated") {
+        fatal_err(e);
+    }
     if let Err(e) = t.commit() {
         fatal_err(e);
     }
@@ -247,7 +254,11 @@ fn run_demo(d: &DB) {
 
 fn main() {
     let flags = parse_flags();
-    let enc_cfg = match load_encryption_key(&flags.keyfile, &flags.keyenv) {
+    let enc_cfg = match load_encryption_key(
+        &flags.keyfile,
+        &flags.keyenv,
+        flags.keyenv_explicit,
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("faze: {}", e);

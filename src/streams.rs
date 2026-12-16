@@ -164,6 +164,9 @@ impl DbInner {
         let mut groups: HashMap<Vec<u8>, Group> = HashMap::new();
         let now = now_unix_nanos();
         let mut it = DbIterator::new_db(Arc::clone(self), None, None, true);
+        // Pin held until after the conditional delete below; see
+        // delete_keys_batch.
+        let scan_seq = it.seq();
         while it.next() {
             let e = it.entry().unwrap();
             let Some((name, is_head)) = stream_record_parts(e.key) else {
@@ -182,7 +185,6 @@ impl DbInner {
         if let Some(e) = it.take_err() {
             return Err(e);
         }
-        drop(it);
 
         if groups.is_empty() {
             return Ok(());
@@ -205,7 +207,8 @@ impl DbInner {
         if expired.is_empty() {
             return Ok(());
         }
-        let n = self.delete_keys_batch(&expired)?;
+        let n = self.delete_keys_batch(&expired, scan_seq)?;
+        drop(it);
         self.logf(&format!(
             "streams: expired {} turn(s), deleted {}",
             expired.len(),
