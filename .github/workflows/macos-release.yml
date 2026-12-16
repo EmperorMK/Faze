@@ -89,7 +89,7 @@ jobs:
           cat "faze-${version}-${platform}.tar.gz.sha256"
           cstage="$(mktemp -d)"
           cp "cdylib/target/${{ matrix.target }}/release/libfaze_cdylib.dylib" "$cstage/"
-          strip "$cstage/libfaze_cdylib.dylib"
+          strip -x "$cstage/libfaze_cdylib.dylib"
           file "$cstage/libfaze_cdylib.dylib"
           tar -czf "faze-cdylib-${version}-${platform}.tar.gz" -C "$cstage" \
             libfaze_cdylib.dylib
