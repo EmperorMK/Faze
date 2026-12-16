@@ -1,9 +1,52 @@
 # Changelog
 
-## Rust crate 0.2.0 (current)
+## Rust crate 0.3.0 (2026-12-16)
 
-Faze was rewritten in Rust. The crate in this repository is version
-0.2.0 (`Cargo.toml`); the entries below it, up to 1.2.0, describe the
+A hardening release. Existing stores, including encrypted ones, open
+unchanged; no migration.
+
+Data-loss windows closed:
+
+- Partial L0 compaction merges the oldest files first, so stale L0
+  values and tombstones cannot shadow merged output.
+- The WAL checkpoint barrier is held through truncation in
+  `flush_oldest`.
+- Vlog reference drops are deferred until after the manifest save
+  that makes the new SST set durable, and applied in batch; nothing
+  is dropped on error paths.
+- `visible_seq` is a true watermark over contiguous completed
+  sequence numbers, so snapshots cannot gain concurrent writes
+  retroactively.
+- The MANIFEST tmp file is fsynced before rename; WAL truncation
+  and vlog roll sync their directory entries.
+
+Sweep, transaction, server, and encryption hardening:
+
+- Retention, stream sweep, and `delete_range` deletes are
+  conditional on the scanned version: keys rewritten after the scan
+  survive the sweep.
+- A finished transaction or released snapshot errors on further use
+  instead of silently succeeding. API change: `Txn::set`,
+  `Txn::delete`, `Txn::rollback`, `Txn::delete_range`, and
+  `Txn::iterator` now return `Result`.
+- The RESP parser enforces caps during reads with no allocation
+  from unauthenticated length headers; `faze-server` caps
+  connections, sets socket timeouts, and reports accept errors
+  loudly instead of exiting with a success status.
+- Passphrase derivation is PBKDF2-HMAC-SHA256 (600,000 iterations)
+  with a random salt in a v2 encryption header. Legacy v1 encrypted
+  stores open unchanged and upgrade file by file as new files are
+  written.
+- An explicit `--keyenv` naming an unset variable fails startup
+  instead of opening the database unencrypted. The unset
+  `FAZE_MASTER_KEY` default still means unencrypted.
+- macOS release builds (arm64 and amd64) are produced by a GitHub
+  Actions workflow, alongside the Linux musl builds.
+
+## Rust crate 0.2.0
+
+Faze was rewritten in Rust. The entries below this one, up to 1.2.0,
+describe the
 original Go implementation and are kept as history. Go API names,
 paths (`cmd/`, `internal/`), and measurements in those entries refer
 to the Go version, not the Rust crate.
@@ -181,7 +224,7 @@ Query and server:
 - Added: defined WAL corruption policy (clean prefix, truncate tail, logged) with corruption tests.
 - Added: `Options.Logger` for recovery and compaction notices.
 - Added: WAL write backpressure (bounded pending-buffer cap, self-draining writers).
-- Added: close semantics — operations after `Close` return `ErrClosed` instead of crashing.
+- Added: close semantics: operations after `Close` return `ErrClosed` instead of crashing.
 - Added: randomized model-based equivalence test (100k ops vs reference map, reopen cycles, deterministic seed).
 
 ## v0.1.0 (2026-10-30)

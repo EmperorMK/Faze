@@ -12,7 +12,7 @@ use faze::query::{compile, Field, FieldType, Op, Predicate, Schema, Tuple, Value
 use faze::server::load_encryption_key;
 use faze::{verify, EncryptionConfig, FazeError, Options, DB};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize)]
 struct RpcReq {

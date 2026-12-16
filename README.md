@@ -5,24 +5,67 @@
 </p>
 
 <p align="center">
-  A fast, disk-backed LSM key/value engine in Rust.<br>
-  Crash-safe writes, honest errors, optional encryption at rest, and drop-in Redis, MCP, and C interfaces.
+  Crash-safe memory for agents and apps: a fast, disk-backed LSM key/value engine in Rust.<br>
+  Durable writes, honest errors, optional encryption at rest, and drop-in Redis, MCP, and C interfaces.
+</p>
+
+<p align="center">
+  <a href="https://github.com/EmperorMK/Faze/releases"><img src="https://img.shields.io/github/v/release/EmperorMK/Faze" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/rust-edition%202021-orange" alt="Rust edition 2021">
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey" alt="macOS and Linux, amd64 and arm64">
 </p>
 
 ---
 
-## Quick Install
+## Quickstart
+
+Install the prebuilt binaries (macOS and Linux, amd64 and arm64):
 
 ```sh
 curl -fsSL https://faze.auxlo.xyz/install.sh | sh
 ```
 
-Installs `faze`, `faze-mcp` and `faze-server` into `~/.local/bin` (macOS and Linux, amd64 and arm64). Prebuilt tarballs are also on the [releases page](https://github.com/EmperorMK/Faze/releases).
+Installs `faze`, `faze-mcp` and `faze-server` into `~/.local/bin`, verifying the sha256 of the downloaded tarball before installing. Pin a version with `curl -fsSL https://faze.auxlo.xyz/install.sh | sh -s -- 0.3.0`. Prebuilt tarballs are also on the [releases page](https://github.com/EmperorMK/Faze/releases).
+
+Or build from source (Rust, edition 2021, Unix/Linux/macOS):
+
+```bash
+git clone https://github.com/EmperorMK/Faze.git
+cd Faze
+cargo build --release
+```
+
+A first session, captured from a real run:
+
+```console
+$ faze --dir demo-data put session:1 '{"step":1}'
+ok session:1
+$ faze --dir demo-data put session:2 '{"step":2}'
+ok session:2
+$ faze --dir demo-data get session:1
+{"step":1}
+$ faze --dir demo-data scan session:1 session:9
+session:1 = {"step":1}
+session:2 = {"step":2}
+$ faze --dir demo-data stats
+visible_seq=2 memtable=134B wal=112B l0_files=0 compact_pending=0 oldest_snapshot_seq=2 tombstones=0 tombstone_bytes=0
+  L0: 0 files, 0 bytes
+  L1: 0 files, 0 bytes
+  L2: 0 files, 0 bytes
+  L3: 0 files, 0 bytes
+  L4: 0 files, 0 bytes
+$ faze --dir demo-data verify
+ok   MANIFEST         manifest 
+ok   wal.log          wal       (112 bytes, 2 records)
+verify: all files pass
+```
 
 ---
 
 ## Contents
 
+- [Quickstart](#quickstart)
 - [Architecture & Features](#architecture--features)
 - [Installation & Building](#installation--building)
 - [Rust Library Usage](#rust-library-usage)
@@ -278,9 +321,9 @@ Apply a preset with `opts.apply_profile(Profile::...)`, `opts.apply_profile_name
 
 | Profile | `memtable_size` | `block_size` | `l0_trigger` | `level_ratio` | `sst_max_size` | `group_commit_delay` | Extra overrides |
 |---|---|---|---|---|---|---|---|
-| `balanced` | `4 MiB` | `4 KiB` | `4` | `4` | `16 MiB` | `0` | — |
-| `hot-reads` | `16 MiB` | `2 KiB` | `3` | `4` | `32 MiB` | `0` | — |
-| `bulk-ingest` | `32 MiB` | `8 KiB` | `8` | `6` | `64 MiB` | `2 ms` | — |
+| `balanced` | `4 MiB` | `4 KiB` | `4` | `4` | `16 MiB` | `0` | none |
+| `hot-reads` | `16 MiB` | `2 KiB` | `3` | `4` | `32 MiB` | `0` | none |
+| `bulk-ingest` | `32 MiB` | `8 KiB` | `8` | `6` | `64 MiB` | `2 ms` | none |
 | `low-memory` | `1 MiB` | `2 KiB` | `3` | `4` | `4 MiB` | `0` | `block_cache_bytes = 4 MiB`, `value_log_threshold = 512 KiB`, `memory_limit_bytes = 256 MiB`, `max_open_readers = 128` |
 
 ---
@@ -310,9 +353,9 @@ Single-dash (`-flag`) and double-dash (`--flag`) forms are both accepted.
 |---|---|---|
 | `--dir DIR` | `faze-data` | Database directory |
 | `--nosync` | `false` | Skip `fdatasync`/`fsync` on WAL commits |
-| `--profile PRESET` | — | Apply `balanced`, `hot-reads`, `bulk-ingest`, or `low-memory` |
+| `--profile PRESET` | none | Apply `balanced`, `hot-reads`, `bulk-ingest`, or `low-memory` |
 | `--json` | `false` | Emit JSON on `put`, `get`, `delete`, `scan`, `stats`, `verify` (byte values as nested `{"v": ...}` / `{"v_b64": ...}` objects) |
-| `--keyfile FILE` | — | Read master key from `FILE` (32 raw bytes or trimmed text) |
+| `--keyfile FILE` | none | Read master key from `FILE` (32 raw bytes or trimmed text) |
 | `--keyenv VAR` | `FAZE_MASTER_KEY` | Read master key from env var `VAR` (pass `""` to disable) |
 
 ### Commands
@@ -413,7 +456,7 @@ faze-mcp --dir DIR [--nosync] [--profile PRESET] [--keyfile FILE] [--keyenv FAZE
 
 ### Faze vs DragonflyDB 2.1
 
-Head-to-head on a single-core test container: 5,000,000 keys x 100-byte values (~550 MB dataset), two rounds per engine. Faze was driven in-process through its C API; DragonflyDB ran as a local server (`--proactor_threads=1`) accessed over RESP with a pipeline depth of 64.
+Measured with faze 0.2.0, head-to-head on a single-core test container: 5,000,000 keys x 100-byte values (~550 MB dataset), two rounds per engine. Faze was driven in-process through its C API; DragonflyDB ran as a local server (`--proactor_threads=1`) accessed over RESP with a pipeline depth of 64.
 
 | Metric | Faze | DragonflyDB 2.1 |
 |---|---|---|

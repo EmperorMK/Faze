@@ -8,7 +8,7 @@ use crate::core::FazeError;
 use crate::db::DB;
 use crate::resp::{self, Command, ReadResult};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const COMMAND_COUNT: i64 = 25;
 /// Bound on simultaneous client connections. Past this, new
 /// connections get an error reply and are closed, so a connection

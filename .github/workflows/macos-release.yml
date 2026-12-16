@@ -58,10 +58,18 @@ jobs:
         run: rustup target add "${{ matrix.target }}"
 
       - name: Build
-        run: >
-          cargo build --release --locked
-          --target "${{ matrix.target }}"
-          --bin faze --bin faze-mcp --bin faze-server
+        env:
+          # Override .cargo/config.toml target-cpu=native: release
+          # artifacts must be portable, and native is wrong when
+          # cross-compiling x86_64 on an Apple silicon runner.
+          RUSTFLAGS: "-C target-cpu=generic"
+        run: |
+          cargo build --release --locked \
+            --target "${{ matrix.target }}" \
+            --bin faze --bin faze-mcp --bin faze-server
+          cargo build --release --locked \
+            --manifest-path cdylib/Cargo.toml \
+            --target "${{ matrix.target }}"
 
       - name: Package
         shell: bash
@@ -79,6 +87,15 @@ jobs:
           shasum -a 256 "faze-${version}-${platform}.tar.gz" \
             > "faze-${version}-${platform}.tar.gz.sha256"
           cat "faze-${version}-${platform}.tar.gz.sha256"
+          cstage="$(mktemp -d)"
+          cp "cdylib/target/${{ matrix.target }}/release/libfaze_cdylib.dylib" "$cstage/"
+          strip "$cstage/libfaze_cdylib.dylib"
+          file "$cstage/libfaze_cdylib.dylib"
+          tar -czf "faze-cdylib-${version}-${platform}.tar.gz" -C "$cstage" \
+            libfaze_cdylib.dylib
+          shasum -a 256 "faze-cdylib-${version}-${platform}.tar.gz" \
+            > "faze-cdylib-${version}-${platform}.tar.gz.sha256"
+          cat "faze-cdylib-${version}-${platform}.tar.gz.sha256"
 
       - name: Smoke test native build
         if: matrix.native
@@ -98,4 +115,6 @@ jobs:
           path: |
             faze-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz
             faze-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+            faze-cdylib-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz
+            faze-cdylib-${{ steps.version.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
           if-no-files-found: error

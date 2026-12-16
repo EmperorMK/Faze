@@ -1,6 +1,6 @@
 # faze architecture
 
-The design of the Rust engine (crate version 0.2.0), stated explicitly.
+The design of the Rust engine (crate version 0.3.0), stated explicitly.
 Where a behavior is a policy decision it is labeled as one. Where the
 current implementation falls short of the design, that is noted rather
 than papered over; see "Known limitations" at the end.
