@@ -14,6 +14,30 @@ use faze::{verify, EncryptionConfig, FazeError, Options, DB};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Largest scan/query limit, matching the advertised schema.
+/// Enforced during execution: iteration stops at the limit
+/// instead of materializing the whole range and truncating.
+const MAX_LIMIT: usize = 100_000;
+/// Largest insert batch, matching the advertised schema.
+const MAX_INSERT_ROWS: usize = 10_000;
+/// Largest single JSON-RPC line accepted on stdin. A line past
+/// this is drained and answered with a parse error; the server
+/// keeps running. 16 MiB holds a base64 value of about 12 MiB.
+const MAX_LINE_BYTES: usize = 16 << 20;
+
+fn parse_limit(a: &Map<String, Value>) -> Result<usize, String> {
+    match a.get("limit") {
+        None | Some(Value::Null) => Ok(1000),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 && n <= MAX_LIMIT as u64 => Ok(n as usize),
+            _ => Err(format!(
+                "limit must be an integer between 1 and {}",
+                MAX_LIMIT
+            )),
+        },
+    }
+}
+
 #[derive(Deserialize)]
 struct RpcReq {
     #[serde(default)]
@@ -35,6 +59,22 @@ struct CliFlags {
     keyenv_explicit: bool,
 }
 
+fn parse_bool_flag(name: &str, eq_val: Option<String>) -> bool {
+    // The Go flag spellings this CLI has always accepted, plus
+    // the explicit false spellings. Anything else is a usage
+    // error instead of silently meaning false: --nosync=garbage
+    // used to turn sync back on (or off) without a word.
+    match eq_val.as_deref() {
+        None => true,
+        Some("true" | "1" | "t" | "T" | "TRUE" | "True") => true,
+        Some("false" | "0" | "f" | "F" | "FALSE" | "False") => false,
+        Some(v) => {
+            eprintln!("faze-mcp: invalid boolean value {:?} for -{}", v, name);
+            process::exit(2);
+        }
+    }
+}
+
 fn parse_flags() -> CliFlags {
     let mut cfg = CliFlags {
         dir: "faze-data".to_string(),
@@ -44,15 +84,25 @@ fn parse_flags() -> CliFlags {
         keyenv: "FAZE_MASTER_KEY".to_string(),
         keyenv_explicit: false,
     };
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // args_os, not args: a non-UTF8 argument must be a clean
+    // usage error, not a panic inside std.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut i = 0;
     while i < raw.len() {
-        let a = &raw[i];
+        let Some(a) = raw[i].to_str() else {
+            eprintln!("faze-mcp: argument is not valid UTF-8");
+            process::exit(2);
+        };
         if a == "--" {
+            if i + 1 < raw.len() {
+                eprintln!("faze-mcp: unexpected argument {:?}", raw[i + 1]);
+                process::exit(2);
+            }
             break;
         }
         if !a.starts_with('-') || a == "-" {
-            break;
+            eprintln!("faze-mcp: unexpected argument {:?}", a);
+            process::exit(2);
         }
         let trimmed = a.trim_start_matches('-');
         let (name, eq_val) = match trimmed.split_once('=') {
@@ -60,12 +110,7 @@ fn parse_flags() -> CliFlags {
             None => (trimmed, None),
         };
         match name {
-            "nosync" => {
-                cfg.nosync = match eq_val {
-                    Some(v) => v == "true" || v == "1" || v == "t" || v == "T",
-                    None => true,
-                };
-            }
+            "nosync" => cfg.nosync = parse_bool_flag(name, eq_val),
             "dir" | "profile" | "keyfile" | "keyenv" => {
                 let val = if let Some(v) = eq_val {
                     v
@@ -75,7 +120,13 @@ fn parse_flags() -> CliFlags {
                         eprintln!("faze-mcp: flag needs an argument: -{}", name);
                         process::exit(2);
                     }
-                    raw[i].clone()
+                    match raw[i].to_str() {
+                        Some(v) => v.to_string(),
+                        None => {
+                            eprintln!("faze-mcp: flag -{} value is not valid UTF-8", name);
+                            process::exit(2);
+                        }
+                    }
                 };
                 match name {
                     "dir" => cfg.dir = val,
@@ -181,7 +232,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "scan",
-            "description": "read keys in a range, inclusive start and exclusive end; omit bounds for everything. results are capped by limit (default 1000)",
+            "description": "read keys in a range, inclusive on both ends; omit bounds for everything. iteration stops at limit (default 1000, maximum 100000) and reports truncated",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -335,8 +386,13 @@ fn coerce(schema: &Schema, field_name: &str, v: Option<&Value>) -> Result<QValue
                 if let Some(u) = n.as_u64() {
                     Ok(QValue::Uint64(u))
                 } else if let Some(f) = n.as_f64() {
+                    // A JSON float is only a uint64 when it is
+                    // exactly integral and in range; 1.5 used to
+                    // truncate silently to 1.
                     if f < 0.0 {
                         Err("negative uint64".to_string())
+                    } else if f.fract() != 0.0 || f >= 18446744073709551616.0 {
+                        Err(format!("{} is not a uint64", f))
                     } else {
                         Ok(QValue::Uint64(f as u64))
                     }
@@ -355,7 +411,14 @@ fn coerce(schema: &Schema, field_name: &str, v: Option<&Value>) -> Result<QValue
                 if let Some(i) = n.as_i64() {
                     Ok(QValue::Int64(i))
                 } else if let Some(f) = n.as_f64() {
-                    Ok(QValue::Int64(f as i64))
+                    if f.fract() != 0.0
+                        || f < -9223372036854775808.0
+                        || f >= 9223372036854775808.0
+                    {
+                        Err(format!("{} is not an int64", f))
+                    } else {
+                        Ok(QValue::Int64(f as i64))
+                    }
                 } else {
                     Err("value does not match field type".to_string())
                 }
@@ -382,36 +445,54 @@ fn run_insert(d: &DB, a: &Map<String, Value>) -> Value {
     };
     let rows = match a.get("rows").and_then(|v| v.as_array()) {
         Some(r) => r,
-        None => &Vec::new(),
+        None => return fail_res("rows must be an array"),
     };
-    let mut written = 0usize;
-    for rm in rows {
+    if rows.is_empty() || rows.len() > MAX_INSERT_ROWS {
+        return fail_res(&format!(
+            "rows must hold between 1 and {} rows",
+            MAX_INSERT_ROWS
+        ));
+    }
+    // Encode every row before writing anything, then commit the
+    // batch as one transaction: a bad row late in the batch used
+    // to leave the earlier rows written with no way to tell how
+    // far it got. Now the batch lands whole or not at all.
+    let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rows.len());
+    for (idx, rm) in rows.iter().enumerate() {
         let Some(row) = rm.as_object() else {
-            return fail_res(&format!("row {}: expected object", written));
+            return fail_res(&format!("row {}: expected object", idx));
         };
         let mut tu = Tuple::new();
         for f in &schema.fields {
             let Some(v) = row.get(&f.name) else {
-                return fail_res(&format!("row {}: missing field {:?}", written, f.name));
+                return fail_res(&format!("row {}: missing field {:?}", idx, f.name));
             };
             let cv = match coerce(&schema, &f.name, Some(v)) {
                 Ok(c) => c,
-                Err(e) => return fail_res(&format!("row {} field {}: {}", written, f.name, e)),
+                Err(e) => return fail_res(&format!("row {} field {}: {}", idx, f.name, e)),
             };
             tu.insert(f.name.clone(), cv);
         }
         let k = match schema.encode_key(&tu) {
             Ok(k) => k,
-            Err(e) => return fail_res(&format!("row {}: encode key: {}", written, e)),
+            Err(e) => return fail_res(&format!("row {}: encode key: {}", idx, e)),
         };
         let v = match schema.encode_value(&tu) {
             Ok(v) => v,
-            Err(e) => return fail_res(&format!("row {}: encode value: {}", written, e)),
+            Err(e) => return fail_res(&format!("row {}: encode value: {}", idx, e)),
         };
-        if let Err(e) = d.put(&k, &v) {
-            return fail_res(&format!("row {}: put: {}", written, e));
+        encoded.push((k, v));
+    }
+    let written = encoded.len();
+    let t = d.new_txn();
+    for (k, v) in &encoded {
+        if let Err(e) = t.set(k, v) {
+            let _ = t.rollback();
+            return fail_res(&format!("insert: {}", e));
         }
-        written += 1;
+    }
+    if let Err(e) = t.commit() {
+        return fail_res(&format!("insert: {}", e));
     }
     text_res(json!({ "ok": true, "written": written }))
 }
@@ -456,25 +537,18 @@ fn run_query(d: &DB, a: &Map<String, Value>) -> Value {
             value: val,
         });
     }
+    let limit = match parse_limit(a) {
+        Ok(n) => n,
+        Err(e) => return fail_res(&e),
+    };
     let plan = match compile(schema, &preds) {
         Ok(pl) => pl,
         Err(e) => return fail_res(&format!("compile: {}", e)),
     };
-    let mut rows = match plan.run(d) {
+    let (rows, truncated) = match plan.run_limit(d, limit) {
         Ok(r) => r,
         Err(e) => return fail_res(&format!("query: {}", e)),
     };
-    let limit = a
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .filter(|&n| n > 0)
-        .map(|n| n as usize)
-        .unwrap_or(1000);
-    let mut truncated = false;
-    if rows.len() > limit {
-        rows.truncate(limit);
-        truncated = true;
-    }
     let mut out = Vec::with_capacity(rows.len());
     for t in rows {
         let mut r = Map::new();
@@ -498,12 +572,15 @@ struct LazyStore {
     profile: String,
     enc_cfg: Option<Arc<EncryptionConfig>>,
     store: Option<DB>,
-    open_err: Option<String>,
 }
 
 impl LazyStore {
     fn open(&mut self) -> Result<&DB, String> {
-        if self.store.is_none() && self.open_err.is_none() {
+        if self.store.is_none() {
+            // A failed open is not cached: the usual cause is
+            // another process holding the directory lock, and
+            // once it exits the next call must succeed without
+            // restarting this server.
             let mut opts = Options {
                 dir: self.dir.clone(),
                 no_sync: self.nosync,
@@ -511,22 +588,12 @@ impl LazyStore {
                 ..Default::default()
             };
             if !self.profile.is_empty() {
-                if let Err(e) = opts.apply_profile_name(&self.profile) {
-                    self.open_err = Some(e.to_string());
-                }
+                opts.apply_profile_name(&self.profile)
+                    .map_err(|e| e.to_string())?;
             }
-            if self.open_err.is_none() {
-                match DB::open(opts) {
-                    Ok(db) => self.store = Some(db),
-                    Err(e) => self.open_err = Some(e.to_string()),
-                }
-            }
+            self.store = Some(DB::open(opts).map_err(|e| e.to_string())?);
         }
-        if let Some(ref e) = self.open_err {
-            Err(e.clone())
-        } else {
-            Ok(self.store.as_ref().unwrap())
-        }
+        Ok(self.store.as_ref().unwrap())
     }
 
     fn close(&mut self) {
@@ -631,24 +698,35 @@ fn call_tool(
                 },
                 _ => None,
             };
-            let limit = a
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .filter(|&n| n > 0)
-                .map(|n| n as usize)
-                .unwrap_or(1000);
-            let mut ents = match d.scan(start.as_deref(), end.as_deref()) {
-                Ok(e) => e,
-                Err(e) => return fail_res(&format!("scan: {}", e)),
+            let limit = match parse_limit(&a) {
+                Ok(n) => n,
+                Err(e) => return fail_res(&e),
             };
-            if ents.len() > limit {
-                ents.truncate(limit);
+            // Iterate with the limit applied as we go: the old
+            // code scanned the whole range into memory and then
+            // truncated, so limit bounded nothing.
+            // Inclusive end, as scan has always behaved here:
+            // iterate from start and stop past end.
+            let mut it = d.new_iterator(start.as_deref(), None);
+            let mut entries: Vec<Value> = Vec::with_capacity(limit.min(1024));
+            let mut truncated = false;
+            while it.next() {
+                let Some(e) = it.entry() else { break };
+                if let Some(ref end) = end {
+                    if e.key > end.as_slice() {
+                        break;
+                    }
+                }
+                if entries.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                entries.push(json!({ "key": b64able(e.key), "value": b64able(e.value) }));
             }
-            let entries: Vec<Value> = ents
-                .iter()
-                .map(|e| json!({ "key": b64able(&e.key), "value": b64able(&e.value) }))
-                .collect();
-            text_res(json!({ "count": entries.len(), "entries": entries }))
+            if let Some(e) = it.take_err() {
+                return fail_res(&format!("scan: {}", e));
+            }
+            text_res(json!({ "count": entries.len(), "entries": entries, "truncated": truncated }))
         }
         "stats" => {
             let st = d.stats();
@@ -662,12 +740,100 @@ fn call_tool(
                 "wal_bytes": st.wal_bytes,
                 "memtable_bytes": st.memtable_bytes,
                 "visible_seq": st.visible_seq,
+                "flush_failures": st.flush_failures,
+                "compaction_failures": st.compaction_failures,
+                "last_flush_error": st.last_flush_error,
+                "last_compaction_error": st.last_compaction_error,
             }))
         }
         "insert" => run_insert(d, &a),
         "query" => run_query(d, &a),
         _ => fail_res(&format!("unknown tool {:?}", name)),
     }
+}
+
+enum LineRead {
+    Eof,
+    TooLong,
+    Line(Vec<u8>),
+}
+
+/// Read one newline-terminated line, bounded. read_line on an
+/// unbounded stdin lets a single line allocate without limit; a
+/// line past the cap is drained to its newline (in bounded
+/// chunks) and reported, so the next request still parses.
+fn read_line_capped<R: BufRead>(reader: &mut R, cap: usize) -> LineRead {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(_) => return LineRead::Eof,
+        };
+        if chunk.is_empty() {
+            return if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line(buf)
+            };
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                if buf.len() + pos + 1 > cap {
+                    reader.consume(pos + 1);
+                    return LineRead::TooLong;
+                }
+                buf.extend_from_slice(&chunk[..=pos]);
+                reader.consume(pos + 1);
+                return LineRead::Line(buf);
+            }
+            None => {
+                let take = chunk.len();
+                if buf.len() + take > cap {
+                    // Drain the rest of the line without storing it.
+                    reader.consume(take);
+                    loop {
+                        let chunk = match reader.fill_buf() {
+                            Ok(c) => c,
+                            Err(_) => return LineRead::TooLong,
+                        };
+                        if chunk.is_empty() {
+                            return LineRead::TooLong;
+                        }
+                        match chunk.iter().position(|&b| b == b'\n') {
+                            Some(pos) => {
+                                reader.consume(pos + 1);
+                                return LineRead::TooLong;
+                            }
+                            None => {
+                                let n = chunk.len();
+                                reader.consume(n);
+                            }
+                        }
+                    }
+                }
+                buf.extend_from_slice(chunk);
+                reader.consume(take);
+            }
+        }
+    }
+}
+
+fn trim_ascii(mut b: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = b.split_first() {
+        if first.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = b.split_last() {
+        if last.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
 }
 
 fn main() {
@@ -690,28 +856,27 @@ fn main() {
         profile: flags.profile,
         enc_cfg: enc_cfg.clone(),
         store: None,
-        open_err: None,
     };
 
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::with_capacity(1 << 20, stdin.lock());
     let mut out = BufWriter::new(stdout.lock());
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
+        let line = match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                write_err(&mut out, &Value::Null, -32700, "parse error: line too long");
+                continue;
+            }
+            LineRead::Line(bytes) => bytes,
         };
-        let _ = n;
-        let trimmed = line.trim();
+        let trimmed = trim_ascii(&line);
         if trimmed.is_empty() {
             continue;
         }
-        let req: RpcReq = match serde_json::from_str::<RpcReq>(trimmed) {
+        let req: RpcReq = match serde_json::from_slice::<RpcReq>(trimmed) {
             Ok(r) if !r.method.is_empty() => r,
             _ => {
                 write_err(&mut out, &Value::Null, -32700, "parse error");

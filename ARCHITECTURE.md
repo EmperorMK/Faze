@@ -58,8 +58,23 @@ memtable insert → background flush to a level-0 SST → leveled compaction.
   once to the value log; the WAL, memtable, and SSTs carry a pointer
   instead of the bytes (WiscKey-style separation). Vlog files roll at
   32 MiB and are reclaimed whole once no live entry references them.
-- An empty value in `put` is stored as a tombstone, so empty values are
-  not representable through `put`. The same applies to `Txn::set`.
+- An empty value is a real value, distinct from a tombstone, on every
+  path (`put`, `Txn::set`, batch entries, stream heads): `get` returns
+  `Ok` with zero bytes and `has` returns true, through the WAL,
+  memtable, SSTs, and compaction. The entry kind byte already
+  distinguished the two on disk, so no format change was needed.
+  `delete` is how a key is removed. Stream turn records still reject
+  empty values as a domain rule.
+- Key and value sizes are validated before anything is written, and
+  oversize writes fail with a clear error instead of truncating a u32
+  length field. The binding limits: one WAL record payload is at most
+  1 GiB (the replay cap; an encrypted record's seal overhead counts
+  against it), so an inline key plus value plus 29 bytes of overhead
+  must fit in 1 GiB, and a transaction batch must fit in one record.
+  A value separated into the value log may be up to 4 GiB minus 1 byte
+  (minus 28 more bytes when encrypted, for the seal overhead inside
+  the frame length), with the key still bound by the WAL record that
+  carries its pointer.
 - Overlapping concurrent writes to the same key can return
   `FazeError::Conflict` instead of last-writer-wins, because the conflict
   claim is taken before the write is applied. Callers that need blind
@@ -84,16 +99,25 @@ sharded LRU block cache; vlog values are fetched with `preadv`.
 - WAL: replay stops at the first record failing CRC or decode; that tail
   is truncated on open. Recovered state is a contiguous prefix of
   acknowledged writes.
-- SSTables: a block failing its CRC32C, or a bad footer, makes reads
-  return `FazeError::Corrupt` rather than a silent miss. A corrupt table
-  never lies.
+- SSTables: a block failing its CRC32C, a CRC-valid block that does
+  not decode, or a bad footer makes reads (point gets and scans
+  alike) return `FazeError::Corrupt` rather than a silent miss. A
+  corrupt table never lies. Length headers in SST, WAL, and vlog
+  files are validated against the bytes the file actually holds
+  before they size any allocation.
 - `faze verify` checks the MANIFEST, every SST (including orphans), the
   WAL, and the vlog, offline. Torn WAL/vlog tails and orphan SSTs are
   reported as notes, not failures, because recovery handles them by
-  design. In human mode a failed verify exits 1; in `-json` mode check
-  the `"ok"` field.
-- `faze repair` clamps `MANIFEST.vlog_live` to validated vlog extents.
-  Run it offline, with the same key the database was written with.
+  design. A failed verify exits 1 in human and `-json` modes alike
+  (JSON also reports `"ok": false`).
+- `faze repair` clamps `MANIFEST.vlog_live` to the plaintext value
+  bytes validated vlog frames actually hold (the unit live counts are
+  kept in, not raw file size)
+  and drops entries whose files are definitively gone. Any other
+  probe failure (missing or wrong key, IO error) aborts repair and
+  leaves the manifest untouched, so live bytes are never marked dead
+  on a guess. Run it offline, with the same key the database was
+  written with.
 
 ## Error taxonomy
 
@@ -114,12 +138,36 @@ sharded LRU block cache; vlog values are fetched with `preadv`.
 
 ## Concurrency and lifecycle
 
-- One process at a time holds a data directory, enforced with an
-  exclusive `fcntl` write lock on `LOCK` (`FazeError::Locked`).
-- After `close()`, operations return `FazeError::Closed`. Snapshots and
-  transactions should not be used after release, commit, or rollback.
+- One handle at a time holds a data directory, enforced with an
+  exclusive `fcntl` write lock on `LOCK` (`FazeError::Locked`), taken
+  before any state is read and released only after the WAL and vlog
+  are closed. Linux uses OFD locks, so a second open in the same
+  process also conflicts; macOS POSIX locks are per-process.
+- After `close()`, operations return `FazeError::Closed`. `close()` is
+  idempotent, and a concurrent second `close()` waits for teardown to
+  finish and returns the same result. Snapshots and transactions
+  should not be used after release, commit, or rollback.
+- `DB::recover()` failure leaves the pre-recover state untouched with
+  the WAL handle restored, so it can be retried; if the WAL cannot be
+  reopened the DB is marked closed instead of serving half-reset
+  state, and `close()` still tears down and releases the lock.
 - Background threads handle memtable flushing, compaction, and the
-  retention/stream sweeper. `close()` drains them.
+  retention/stream sweeper. `close()` drains them. Flush and
+  compaction failures are never swallowed: each is logged, counted in
+  `Stats` (`flush_failures`, `compaction_failures`), and kept as
+  `last_flush_error` / `last_compaction_error` until a success clears
+  it, so a corrupt SST stalling compaction with L0 growing is visible
+  in `db.stats()` and the CLI/MCP stats output. Retries back off
+  exponentially (50 ms doubling to a 30 s cap) on the worker threads
+  instead of hot-looping; a failed compaction pass stops the run
+  immediately. Data stays in the WAL and memtables while flushing is
+  stalled, and partial SST outputs from a failed merge or flush are
+  removed so retries do not pile up orphans.
+- Compaction decides the bottom level from the levels actually in
+  the manifest, not from `opts.max_level`. Reopening a database with
+  a smaller `max_level` than it was created with keeps the deeper
+  levels live and compacting, and tombstones are only dropped at the
+  real bottom, so deleted keys cannot resurrect from below.
 
 ## Transactions and snapshots
 
@@ -130,29 +178,76 @@ instead of retrying. That is a policy: the loser retries explicitly.
 
 Snapshots pin a sequence number and serve point-in-time `get` and
 `scan` while writes continue; compaction keeps versions a live snapshot
-can still see.
+can still see. The sequence capture and pin registration are one
+atomic step under the pin lock (the same lock compaction's
+minimum-active-sequence scan holds), for snapshots, transactions, and
+iterators alike, so compaction can never be told a sequence is
+unpinned moments before a snapshot pins it.
 
-Current limits, stated plainly:
-
-- Iterator reads inside a transaction are not recorded in the read set,
-  and scans have no phantom protection: a concurrent insert into a
-  scanned range is not detected at commit.
-- Read-only transactions commit without validating their reads.
+Read validation covers point reads, iterator reads, and predicate
+ranges: `scan` and `iterator` record their range (inclusive end for
+`scan`, half-open for `iterator`), every key an iterator yields joins
+the read set, and a concurrent insert or update anywhere in a
+recorded range conflicts at commit, so scans have phantom
+protection and write-skew through a scanned range is detected.
+Read-only transactions validate their reads the same way and return
+`FazeError::Conflict` when a read key or range changed underneath
+them. Two costs are stated plainly: an iterator's range is recorded
+at creation, so a partially consumed iterator can conflict on a key
+it never reached, and range validation scans the retained conflict
+claims once per commit. Consume iterators before committing; keys
+yielded after commit are not validated.
 
 ## Streams and retention
 
 Streams store append-only turn records beside a mutable head record,
 under the reserved key tag `0xff 0xff 'T'`. Stream names containing
-those bytes are rejected. A background sweeper enforces per-stream caps
-(`stream_turns`, default 200; `stream_max_age`, default 30 days); heads
-never expire. A `faze.streams` marker file makes reopens resume sweeping
-without waiting for a new stream write.
+those bytes are rejected. A stream record is exactly a name, the tag,
+and an 8-byte sequence suffix with nothing after it; only keys of
+that exact shape are listed, swept, or deleted as stream records, so
+an ordinary key that merely contains the tag bytes is never treated
+as a turn. A key matching the exact shape is in the reserved stream
+namespace by definition, since it is indistinguishable from a record
+an older build wrote. A background sweeper enforces per-stream caps
+(`stream_turns`, default 200; `stream_max_age`, default 30 days);
+heads never expire. The `faze.streams` marker file is written and
+synced before the first stream record commits, and a stream write
+fails if the marker cannot be made durable. If a marker was lost
+under an older build, the first sweep pass after open still scans
+for turn records and re-creates the marker when it finds them, so
+sweeping cannot stay disabled for the life of a store.
 
 Retention rules are prefix-scoped (`max_age`, `keep_newest`, optional
 grouping function), enforced by the sweeper and during compaction.
-`keep_newest` ranks by key order, so it means "newest" only when keys
-embed a monotonic suffix. Chunked `delete_range` tombstones a range in
+`keep_newest` ranks by write age, newest first (write time, then
+sequence, then key spelling as a deterministic tie-break), within
+each group when a grouping function is set. Age comparisons saturate:
+a `max_age` beyond the i64 nanosecond range (about 292 years) expires
+nothing, in the sweeper and in compaction alike, instead of wrapping
+negative. Chunked `delete_range` tombstones a range in
 bounded-memory batches.
+
+## Backup and restore
+
+`backup(dst)` builds the copy (SSTs, value-log files, the stream
+marker, manifest last) in a staging directory next to the destination
+and renames it into place only when complete, so a crash or failure
+leaves any previous backup intact and never a half-copied mix. The
+destination must be absent, empty, or a previous faze backup, which
+is replaced atomically; a non-empty directory that is not a previous
+backup, and any destination overlapping the data directory, is
+refused untouched. `DB::restore(backup, dst, opts)` validates that
+the backup holds exactly the expected files (manifest, the SSTs it
+lists, value-log files, the stream marker) and nothing else, stages
+the copy the same way, and opens it. The restore destination must be
+absent or empty and must not overlap the backup; an existing store
+is refused, never merged into or cleared. When opening the restored
+store fails, the destination is removed again so the restore can be
+retried, and the backup is never modified. A crash can leave a
+hidden staging or replaced-destination directory (`.name.faze-tmp-*`
+or `.name.faze-old-*`) next to the destination; it is safe to delete.
+Backups preserve the encryption state of the source, and backups
+taken by older builds restore unchanged.
 
 ## Query layer
 
@@ -166,7 +261,17 @@ compiled plan is a seek range plus residual predicates:
 - no key bounds → full scan plus filter, paying decode cost honestly
 
 Range bounds only ever widen the scan; residual predicates restore
-exactness, so a bound never excludes a valid row.
+exactness, so a bound never excludes a valid row. A point plan (every
+key field equality-pinned) is one exact `get` even when residual
+predicates remain: they are evaluated against that single row, and
+extra predicates on a pinned key field are residuals, never dropped.
+Decoding is strict: trailing bytes in a key or value and
+non-canonical (overlong) uvarint lengths are malformed. In a scan
+plan a malformed row under the table prefix (a raw `put`, a row from
+another schema version) is skipped and does not count against the
+limit, so one bad row cannot fail the whole query; engine-level
+corruption still errors. A malformed row at a point plan's exact key
+returns `FazeError::Corrupt` instead of reading as a miss.
 
 ## Encryption at rest
 
@@ -234,16 +339,76 @@ authentication; per-file keys prevent relocation between files.
   machine-readable JSON. Byte values render as nested objects:
   `{"v": "..."}` when valid UTF-8, `{"v_b64": "..."}` otherwise, for
   both keys and values.
-- Exit codes: 0 success, 1 runtime error or failed verify (human mode;
-  in JSON mode verify reports `"ok": false`), 2 usage error.
+- Exit codes: 0 success, 1 runtime error or failed verify/audit/dump
+  (JSON mode included; verify also reports `"ok": false`), 2 usage
+  error.
 - `faze-mcp` byte arguments accept a plain string or `{"b64": "..."}`;
   responses use the same `v` / `v_b64` shapes.
 
 ## Known limitations
 
-The load-bearing findings from the 2026-12-16 audit (data-loss
-windows, sweep delete races, transaction retry semantics, RESP
-pre-auth allocation, passphrase KDF) are fixed. Remaining known
-issues from that audit are smaller: see the audit notes in the
-project history. Faze is still best used embedded, single-process,
-on a trusted host.
+The findings from the 2026-12-16 audit are fixed in tiers: the
+load-bearing ones (data-loss windows, sweep delete races,
+transaction retry semantics, RESP pre-auth allocation, passphrase
+KDF), the next tier (empty-value semantics, key/value size
+validation, WAL replay double-counting value-log references,
+bottom-level tombstone drops trusting `opts.max_level`, silent
+flush/compaction stalls with hot retries, the snapshot pin
+registration race, stream sweep tag collisions, `keep_newest` key
+ranking, huge `max_age` overflow, the fire-and-forget stream
+marker, backup/restore destination safety, transaction phantom and
+read-only validation), the surface tier (C ABI null checks, handle
+reclamation, and distinct error codes; CLI exit codes, argument and
+flag validation, non-UTF8 handling, restore without opening the
+--dir database, demo refusing to overwrite user:* keys; killstorm
+torn ack lines and anomaly exit; RESP atomic SETNX/MSET/DEL, MGET
+error isolation, CONFIG auth and honest SET errors, constant-time
+password comparison, RESET dropping auth, Redis-shaped HELLO,
+fabrication-free INFO, and the linear key-cursor SCAN; MCP limits
+that stop iteration, all-or-nothing insert batches, fractional
+float rejection, the 16 MiB stdin line cap, and lazy-open retry),
+and the query/test tier (point plans are exact gets with residuals
+evaluated on the row, strict query decode, malformed rows isolated
+in scan plans, and regression tests that assert instead of
+printing). What remains is stated plainly:
+
+- Overlapping concurrent plain writes to the same key can return
+  `FazeError::Conflict` instead of last-writer-wins, because the
+  conflict claim is taken before the write is applied. This is
+  current behavior, deliberately kept: callers that need blind
+  overwrite semantics retry on conflict.
+- Every module under `src/` is `pub`, so internals are reachable
+  as public API. Only the re-exports in `src/lib.rs` are the stable
+  surface; no module-visibility hygiene pass has been done.
+- A `MANIFEST.vlog_live` count already inflated by the old WAL
+  replay double-count is only clamped to the file's plaintext
+  capacity on open or by `faze repair`, not recomputed from the
+  live pointer set, so some dead bytes can stay counted (delaying
+  vlog reclamation) until the file's references turn over.
+- Directory locking is per-handle on Linux (OFD locks) but only
+  per-process on macOS (POSIX locks): a second open of the same
+  directory inside one macOS process is not excluded by the lock.
+- Performance costs kept by design: transaction range validation
+  scans the retained conflict claims once per commit, and an
+  iterator's range is recorded at creation, so a partially
+  consumed iterator can conflict on a key it never reached (keys
+  yielded after commit are not validated). `DB::scan` and the
+  snapshot/transaction scans materialize their whole range; the
+  iterators stream. RESP `KEYS` materializes every matching key
+  (`SCAN` pages instead, and a legacy integer cursor keeps its old
+  positional, quadratic-walk meaning). A query plan with no key
+  bounds is a full scan with decode and residual filtering.
+  Passphrase derivation is PBKDF2-HMAC-SHA256 at 600,000 iterations
+  per config and per distinct salt opened, which is slow in debug
+  builds by design.
+- A scan query skips malformed rows silently; no skipped-row count
+  is reported. A key matching the exact stream-record shape is in
+  the reserved stream namespace even if user code wrote it. The C
+  ABI checks nulls but cannot check that pointers are valid for
+  their stated length or that a handle is still live. A crashed
+  backup or restore can leave a hidden staging directory beside
+  the destination; it is safe to delete.
+
+Faze is still best used embedded, single-process, on a trusted
+host. Bind the RESP server to localhost unless you have thought
+about exposure.

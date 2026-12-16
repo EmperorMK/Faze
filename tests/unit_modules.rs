@@ -22,8 +22,8 @@ use faze::resp::{
 };
 use faze::server::{glob_match, Server};
 use faze::sst::{
-    decode_get, decode_uvarint, encode_uvarint, unclosed_readers, verify_file, Cache, Reader,
-    Writer,
+    decode_get, decode_get_checked, decode_uvarint, encode_uvarint, unclosed_readers,
+    verify_file, Cache, Reader, Writer,
 };
 use faze::vlog::{self, ValueLog};
 use faze::wal::{self, replay, replay_each, truncate_to, RecordRef, WAL};
@@ -429,7 +429,15 @@ fn test_sst_decode_get_multiversion_bloom_cache_and_uncached() {
     }
     let (_, _, _, vs, ve) = decode_get(&blk, b"b", 15, true).unwrap();
     assert_eq!(&blk[vs..ve], b"v10b");
-    assert!(decode_get(&blk[..blk.len() - 2], b"b", 25, true).is_some() || true);
+    // Truncating the last entry's value makes the block
+    // undecodable: the checked decoder reports corruption (it
+    // does not fall back to the older complete version), and the
+    // lossy wrapper reads that as a miss.
+    let truncated = &blk[..blk.len() - 2];
+    assert!(decode_get_checked(truncated, b"b", 25, true)
+        .unwrap_err()
+        .is_corrupt());
+    assert!(decode_get(truncated, b"b", 25, true).is_none());
     let mut dummy = Vec::new();
     encode_uvarint(&mut dummy, 16384);
     assert_eq!(decode_uvarint(&dummy), Some((16384, 3)));
@@ -561,6 +569,151 @@ fn test_query_encode_decode_and_compiled_plans() {
     .unwrap();
     assert!(pt.describe().contains("point"));
     assert_eq!(pt.run(&d).unwrap().len(), 1);
+    d.close().unwrap();
+}
+
+#[test]
+fn test_query_point_residuals_strict_decode_and_malformed_rows() {
+    let schema = Schema {
+        table: "events".into(),
+        fields: vec![
+            Field {
+                name: "org".into(),
+                field_type: FieldType::String,
+                in_key: true,
+            },
+            Field {
+                name: "id".into(),
+                field_type: FieldType::Uint64,
+                in_key: true,
+            },
+            Field {
+                name: "msg".into(),
+                field_type: FieldType::String,
+                in_key: false,
+            },
+        ],
+    };
+    let row = |org: &str, id: u64, msg: &str| {
+        let mut t = Tuple::new();
+        t.insert("org".into(), QValue::String(org.into()));
+        t.insert("id".into(), QValue::Uint64(id));
+        t.insert("msg".into(), QValue::String(msg.into()));
+        (
+            schema.encode_key(&t).unwrap(),
+            schema.encode_value(&t).unwrap(),
+        )
+    };
+    let pred = |field: &str, op: Op, value: QValue| Predicate {
+        field: field.into(),
+        op,
+        value,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let d = DB::open(Options {
+        dir: dir.path().to_path_buf(),
+        no_sync: true,
+        ..Default::default()
+    })
+    .unwrap();
+    for (org, id, msg) in [("acme", 1, "hello"), ("acme", 2, "world"), ("beta", 1, "other")] {
+        let (k, v) = row(org, id, msg);
+        d.put(&k, &v).unwrap();
+    }
+    // Malformed rows under the same table prefix: trailing bytes
+    // in the value, trailing bytes in the key, and a truncated
+    // key field. None may fail or join a scan query.
+    let (k3, mut v3) = row("acme", 3, "bad-value");
+    v3.push(0xff);
+    d.put(&k3, &v3).unwrap();
+    let (mut k9, v9) = row("acme", 9, "bad-key");
+    k9.extend_from_slice(b"extra");
+    d.put(&k9, &v9).unwrap();
+    d.put(b"events\x00acme\x00\x00\x01", b"short-key").unwrap();
+
+    // Strict decode: trailing bytes and overlong uvarints reject.
+    let (k1, v1) = row("acme", 1, "hello");
+    assert!(schema.decode(&k1, &v1).is_ok());
+    let mut k_trail = k1.clone();
+    k_trail.push(0);
+    assert!(schema.decode(&k_trail, &v1).unwrap_err().is_corrupt());
+    let mut v_trail = v1.clone();
+    v_trail.push(0);
+    assert!(schema.decode(&k1, &v_trail).unwrap_err().is_corrupt());
+    let mut v_overlong = vec![0x85, 0x00];
+    v_overlong.extend_from_slice(b"hello");
+    assert!(schema.decode(&k1, &v_overlong).unwrap_err().is_corrupt());
+
+    // Scan isolates malformed rows and still honors residuals on
+    // an equality-pinned key field.
+    let scan = compile(
+        schema.clone(),
+        &[pred("org", Op::Eq, QValue::String("acme".into()))],
+    )
+    .unwrap();
+    let rows = scan.run(&d).unwrap();
+    let ids: Vec<u64> = rows
+        .iter()
+        .map(|r| match r.get("id").unwrap() {
+            QValue::Uint64(id) => *id,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 2]);
+    let (page, truncated) = scan.run_limit(&d, 1).unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(truncated);
+    let pinned_ne = compile(
+        schema.clone(),
+        &[
+            pred("org", Op::Eq, QValue::String("acme".into())),
+            pred("org", Op::Ne, QValue::String("acme".into())),
+        ],
+    )
+    .unwrap();
+    assert_eq!(pinned_ne.run(&d).unwrap().len(), 0);
+
+    // Point plan: residuals on value fields and extra predicates
+    // on pinned key fields are evaluated against the single row.
+    let point = |extra: Vec<Predicate>| {
+        let mut preds = vec![
+            pred("org", Op::Eq, QValue::String("acme".into())),
+            pred("id", Op::Eq, QValue::Uint64(1)),
+        ];
+        preds.extend(extra);
+        compile(schema.clone(), &preds).unwrap()
+    };
+    let p = point(vec![pred("msg", Op::Eq, QValue::String("hello".into()))]);
+    assert!(p.describe().contains("point"), "{}", p.describe());
+    assert_eq!(p.run(&d).unwrap().len(), 1);
+    let (none, truncated) = p.run_limit(&d, 0).unwrap();
+    assert!(none.is_empty());
+    assert!(truncated);
+    let p = point(vec![pred("msg", Op::Eq, QValue::String("world".into()))]);
+    assert_eq!(p.run(&d).unwrap().len(), 0);
+    let (none, truncated) = p.run_limit(&d, 0).unwrap();
+    assert!(none.is_empty());
+    assert!(!truncated);
+    let p = point(vec![pred("id", Op::Gt, QValue::Uint64(5))]);
+    assert_eq!(p.run(&d).unwrap().len(), 0);
+    let p = point(vec![
+        pred("id", Op::Eq, QValue::Uint64(1)),
+        pred("id", Op::Ge, QValue::Uint64(1)),
+    ]);
+    assert_eq!(p.run(&d).unwrap().len(), 1);
+
+    // A malformed row at the exact point key errors instead of
+    // reading as a miss.
+    let p = compile(
+        schema,
+        &[
+            pred("org", Op::Eq, QValue::String("acme".into())),
+            pred("id", Op::Eq, QValue::Uint64(3)),
+        ],
+    )
+    .unwrap();
+    assert!(p.run(&d).unwrap_err().is_corrupt());
     d.close().unwrap();
 }
 

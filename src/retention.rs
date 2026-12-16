@@ -20,6 +20,20 @@ pub struct RetentionRule {
     pub group_fn: Option<GroupFn>,
 }
 
+/// True when an entry written at `wt` (unix nanos) is older than
+/// `max_age` at `now`. The duration conversion saturates: a
+/// `max_age` beyond the i64 nanosecond range (about 292 years)
+/// means nothing can be old enough to expire, never a wrapped
+/// negative threshold that expires everything. Entries with no
+/// recorded write time (`wt <= 0`, legacy data) never age out.
+pub(crate) fn age_exceeded(now: i64, wt: i64, max_age: Duration) -> bool {
+    if wt <= 0 || max_age.is_zero() {
+        return false;
+    }
+    let max_age_ns = i64::try_from(max_age.as_nanos()).unwrap_or(i64::MAX);
+    now.saturating_sub(wt) > max_age_ns
+}
+
 pub(crate) fn prefix_end(p: &[u8]) -> Option<Vec<u8>> {
     let mut end = p.to_vec();
     for i in (0..end.len()).rev() {
@@ -35,6 +49,7 @@ pub(crate) fn prefix_end(p: &[u8]) -> Option<Vec<u8>> {
 impl DbInner {
     pub(crate) fn retention_loop(self: Arc<Self>) {
         let interval = self.opts.retention_interval;
+        let mut first_tick = true;
         loop {
             {
                 let mut g = self.sweep_sig.mu.lock();
@@ -46,19 +61,32 @@ impl DbInner {
                     return;
                 }
             }
-            for rule in &self.opts.retention {
-                if let Err(e) = self.apply_retention(rule) {
-                    self.logf(&format!("retention: {}", e));
-                }
-            }
-            if self.stream_seen.load(AtomOrd::Acquire) {
-                if let Err(e) = self.stream_sweep() {
-                    self.logf(&format!("streams: {}", e));
-                }
-            }
-            self.retry_vlog_deletes();
-            self.maybe_compact();
+            self.retention_tick(first_tick);
+            first_tick = false;
         }
+    }
+
+    /// One sweeper pass. The first pass after open sweeps streams
+    /// even when no `faze.streams` marker was found: a marker lost
+    /// to a crash under an older build (or a backup taken without
+    /// one) must not disable stream sweeping for the life of the
+    /// store. That costs one keys-only scan per process that lives
+    /// past the first interval; the sweep re-creates the marker
+    /// when it finds turn records, and later passes skip the scan
+    /// for stores with no streams.
+    pub(crate) fn retention_tick(self: &Arc<Self>, first_tick: bool) {
+        for rule in &self.opts.retention {
+            if let Err(e) = self.apply_retention(rule) {
+                self.logf(&format!("retention: {}", e));
+            }
+        }
+        if first_tick || self.stream_seen.load(AtomOrd::Acquire) {
+            if let Err(e) = self.stream_sweep() {
+                self.logf(&format!("streams: {}", e));
+            }
+        }
+        self.retry_vlog_deletes();
+        self.maybe_compact();
     }
 
     pub(crate) fn apply_retention(self: &Arc<Self>, rule: &RetentionRule) -> Result<()> {
@@ -67,7 +95,6 @@ impl DbInner {
         }
         let end = prefix_end(&rule.prefix);
         let now = now_unix_nanos();
-        let max_age_ns = rule.max_age.as_nanos() as i64;
         let mut it = DbIterator::new_db(
             Arc::clone(self),
             if rule.prefix.is_empty() {
@@ -84,15 +111,21 @@ impl DbInner {
         // conditional delete checks them.
         let scan_seq = it.seq();
         let mut expired: Vec<Vec<u8>> = Vec::new();
-        let mut ranked: Vec<Vec<u8>> = Vec::new();
+        // (write_time, seq, key): keep_newest ranks by age, newest
+        // write first. Key spelling is only the final tie-break for
+        // entries sharing a write time and sequence (a batch), so
+        // the ranking is deterministic without pretending the key
+        // encodes recency. Legacy entries with no write time rank
+        // oldest, ordered among themselves by sequence.
+        let mut ranked: Vec<(i64, u64, Vec<u8>)> = Vec::new();
         while it.next() {
             let e = it.entry().unwrap();
-            if max_age_ns > 0 && e.write_time > 0 && now - e.write_time > max_age_ns {
+            if age_exceeded(now, e.write_time, rule.max_age) {
                 expired.push(e.key.to_vec());
                 continue;
             }
             if rule.keep_newest > 0 {
-                ranked.push(e.key.to_vec());
+                ranked.push((e.write_time, e.seq, e.key.to_vec()));
             }
         }
         if let Some(e) = it.take_err() {
@@ -100,10 +133,14 @@ impl DbInner {
         }
 
         if rule.keep_newest > 0 {
-            ranked.sort_unstable_by(|a, b| b.cmp(a));
+            ranked.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            });
             if let Some(ref gfn) = rule.group_fn {
                 let mut counts: HashMap<Vec<u8>, usize> = HashMap::with_capacity(16);
-                for k in ranked {
+                for (_, _, k) in ranked {
                     let g = gfn(&k);
                     let cnt = counts.entry(g.to_vec()).or_insert(0);
                     *cnt += 1;
@@ -112,7 +149,7 @@ impl DbInner {
                     }
                 }
             } else if ranked.len() > rule.keep_newest {
-                expired.extend(ranked.drain(rule.keep_newest..));
+                expired.extend(ranked.drain(rule.keep_newest..).map(|(_, _, k)| k));
             }
         }
         if expired.is_empty() {
@@ -184,7 +221,33 @@ impl DbInner {
     ) -> Result<usize> {
         let mut n = 0usize;
         let max_batch = self.opts.max_batch_entries.max(1);
-        for chunk in keys.chunks(max_batch) {
+        // Chunk by count and by WAL payload bytes: a chunk of
+        // max_batch huge keys would otherwise exceed the WAL
+        // record limit and fail the whole sweep. A single key that
+        // alone exceeds the limit still goes in its own chunk and
+        // fails validation there, as it could never have been
+        // written by this build.
+        let mut chunks: Vec<&[Vec<u8>]> = Vec::new();
+        let mut start = 0usize;
+        while start < keys.len() {
+            let mut end = start;
+            let mut payload = 12usize;
+            while end < keys.len() && end - start < max_batch {
+                let entry_payload =
+                    crate::core::WAL_ENTRY_OVERHEAD + keys[end].len();
+                if end > start
+                    && payload + entry_payload
+                        > crate::core::MAX_WAL_RECORD_PAYLOAD
+                {
+                    break;
+                }
+                payload += entry_payload;
+                end += 1;
+            }
+            chunks.push(&keys[start..end]);
+            start = end;
+        }
+        for chunk in chunks {
             let claimed = {
                 let mut cm = self.commit_mu.lock();
                 let live: Vec<&Vec<u8>> = chunk
@@ -307,9 +370,6 @@ impl DbInner {
         rule: Option<&RetentionRule>,
         now: i64,
     ) -> bool {
-        if wt <= 0 {
-            return false;
-        }
         let rule = match rule {
             Some(r) => r,
             None => match self.retention_rule_for(key) {
@@ -317,10 +377,10 @@ impl DbInner {
                 None => return false,
             },
         };
-        if rule.max_age.is_zero() {
-            return false;
-        }
-        now - wt > rule.max_age.as_nanos() as i64
+        // Saturating age math: a huge max_age must expire nothing
+        // here, not wrap negative and expire everything at the
+        // bottom level. See age_exceeded.
+        age_exceeded(now, wt, rule.max_age)
     }
 
     fn retention_rule_for(&self, key: &[u8]) -> Option<&RetentionRule> {

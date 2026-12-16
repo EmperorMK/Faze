@@ -31,9 +31,9 @@ describe that version. This document describes the Rust crate.
   scan/stats/verify emits machine-readable JSON on stdout. Byte values
   render as nested objects: {"v": "..."} when valid UTF-8,
   {"v_b64": "..."} otherwise, for both keys and values. Exit codes:
-  0 success, 1 runtime error or failed verify in human mode, 2 usage
-  error. In JSON mode, verify reports {"ok": false, ...}; check the
-  "ok" field instead of relying on the exit code.
+  0 success, 1 runtime error or failed verify/audit/dump check (JSON
+  mode too), 2 usage error (extra arguments, invalid flag values).
+  Flags may follow the command arguments; -- stops flag parsing.
 - CLI commands: put, get, delete, scan (inclusive both ends), stats,
   verify, audit, repair, compact --full, backup DSTDIR,
   restore BACKUPDIR NEWDIR, dump, bench, demo. Backup/restore operate
@@ -46,8 +46,11 @@ describe that version. This document describes the Rust crate.
 - `faze verify --dir DIR` checks MANIFEST, SSTs (including orphans),
   WAL, and vlog offline. Torn WAL/vlog tails and orphan SSTs are notes,
   not failures, because recovery handles them by design.
-  `faze repair` clamps MANIFEST vlog accounting to validated extents;
-  run it offline with the database's key.
+  `faze repair` clamps MANIFEST vlog accounting to the plaintext
+  value bytes validated vlog frames hold
+  and drops entries for files definitively gone; any other probe
+  failure (missing or wrong key, IO error) aborts with the manifest
+  untouched. Run it offline with the database's key.
 - Tuning profiles: `opts.apply_profile(Profile::...)` or `--profile
   NAME` (balanced, hot-reads, bulk-ingest, low-memory; README has the
   table). Profiles never change durability.
@@ -57,15 +60,29 @@ describe that version. This document describes the Rust crate.
   SSTs; read ARCHITECTURE.md before relying on either.
 - `DB::recover()` reruns crash recovery in-process: it drains writes,
   replays the valid WAL prefix, and truncates a torn or corrupt tail.
+  On failure the prior state is kept and the WAL handle restored for a
+  retry, or the DB is marked closed if the WAL cannot be reopened.
+- An empty value is a real value, distinct from a tombstone, on every
+  write path (put, Txn::set, stream heads); delete removes a key.
+  Oversize keys, values, and batches are rejected before writing:
+  one WAL record payload is at most 1 GiB, a value-log value at most
+  about 4 GiB. Flush/compaction failures surface in Stats
+  (flush_failures, compaction_failures, last_flush_error,
+  last_compaction_error) and retry with backoff, not silently.
 - Transactions are optimistic: `db.new_txn()`, buffered reads/writes,
   `commit()` validates read/write sets and returns Conflict on a
-  write-write or read-write conflict. Iterator reads are not tracked
-  and scans have no phantom protection. Snapshots (`db.new_snapshot()`)
+  write-write or read-write conflict. Iterator reads are tracked,
+  scans and iterators predicate-read their range (phantoms conflict),
+  and read-only commits validate their reads. Snapshots (`db.new_snapshot()`)
   pin a sequence for point-in-time get/scan.
 - Streams: `set_head`/`head` keep a mutable record per stream;
   `append`/`read_turns` store sequential turns; the engine sweeps old
-  turns automatically (default keep 200, max age 30 days). Retention
-  rules expire key prefixes by age and count.
+  turns automatically (default keep 200, max age 30 days). Only exact
+  stream-record keys are swept. Retention rules expire key prefixes
+  by age and keep_newest count, ranked by write age. Backup stages
+  next to the destination and renames into place (destination absent,
+  empty, or a previous backup); restore copies only expected backup
+  files into an absent or empty destination.
 - `faze-mcp --dir DIR` is an MCP server over stdio: newline-delimited
   JSON-RPC 2.0. Tools: put, get, delete, scan, stats, verify, insert,
   query. Byte arguments take a plain string or {"b64": "..."};
@@ -73,8 +90,11 @@ describe that version. This document describes the Rust crate.
   bounds are inclusive on both ends; limit (default 1000) truncates
   the result. insert/query take a typed schema {"table",
   "fields":[{"name","type","in_key"}]} plus predicates
-  {"field","op","value"} (ops: eq ne gt ge lt le). One process holds
-  the data directory lock: keep the MCP server the sole writer.
+  {"field","op","value"} (ops: eq ne gt ge lt le). Query decode is
+  strict (trailing bytes, overlong uvarints are malformed); scan
+  plans skip malformed rows, a point plan errors on one at its exact
+  key. One process holds the data directory lock: keep the MCP
+  server the sole writer.
 - `faze-server --dir DIR [--addr 127.0.0.1:6379] [--password PASS]`
   speaks RESP2, a 25-command Redis subset (PING, GET, SET, SETNX,
   MSET, MGET, DEL, EXISTS, KEYS, SCAN, INFO, AUTH, and friends).

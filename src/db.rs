@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering as AtomOrd};
 use std::sync::{Arc, Once, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::FxHashMap;
@@ -171,6 +171,20 @@ pub struct Stats {
     pub tombstone_bytes: i64,
     pub vlog_files: usize,
     pub vlog_bytes: i64,
+    /// Cumulative background flush failures since open.
+    pub flush_failures: u64,
+    /// Cumulative background compaction failures since open.
+    pub compaction_failures: u64,
+    /// Most recent flush failure not yet followed by a successful
+    /// flush or checkpoint. `Some` means flushing is currently
+    /// stalled or backing off; the data is still in the WAL and
+    /// memtables, but L0 will grow until this clears.
+    pub last_flush_error: Option<String>,
+    /// Most recent compaction failure not yet followed by a
+    /// successful compaction pass. `Some` means compaction is
+    /// currently stalled or backing off (for example a corrupt SST
+    /// it cannot merge) and L0 will grow until this clears.
+    pub last_compaction_error: Option<String>,
 }
 
 impl fmt::Display for Stats {
@@ -189,6 +203,19 @@ impl fmt::Display for Stats {
         )?;
         for l in &self.levels {
             writeln!(f, "  L{}: {} files, {} bytes", l.level, l.files, l.bytes)?;
+        }
+        if self.flush_failures > 0 || self.compaction_failures > 0 {
+            writeln!(
+                f,
+                "  flush_failures={} compaction_failures={}",
+                self.flush_failures, self.compaction_failures
+            )?;
+        }
+        if let Some(ref e) = self.last_flush_error {
+            writeln!(f, "  last_flush_error={}", e)?;
+        }
+        if let Some(ref e) = self.last_compaction_error {
+            writeln!(f, "  last_compaction_error={}", e)?;
         }
         Ok(())
     }
@@ -299,6 +326,49 @@ impl Signal {
     }
 }
 
+/// Background flush/compaction failure state. Failures used to be
+/// swallowed (an eprintln at best) while the loops retried hot, so a
+/// corrupt SST could stall compaction with L0 growing and no signal
+/// an operator could see. Now every failure is counted, the latest
+/// is kept for Stats until a success clears it, and retries back
+/// off exponentially instead of spinning.
+pub(crate) struct BgState {
+    pub(crate) flush_failures: u64,
+    pub(crate) compaction_failures: u64,
+    pub(crate) last_flush_error: Option<String>,
+    pub(crate) last_compaction_error: Option<String>,
+    pub(crate) flush_backoff: Duration,
+    pub(crate) compaction_backoff: Duration,
+    pub(crate) flush_retry_at: Option<Instant>,
+    pub(crate) compaction_retry_at: Option<Instant>,
+}
+
+impl BgState {
+    pub(crate) fn new() -> Self {
+        Self {
+            flush_failures: 0,
+            compaction_failures: 0,
+            last_flush_error: None,
+            last_compaction_error: None,
+            flush_backoff: Duration::ZERO,
+            compaction_backoff: Duration::ZERO,
+            flush_retry_at: None,
+            compaction_retry_at: None,
+        }
+    }
+}
+
+pub(crate) const BG_BACKOFF_MIN: Duration = Duration::from_millis(50);
+pub(crate) const BG_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+pub(crate) fn next_backoff(cur: Duration) -> Duration {
+    if cur.is_zero() {
+        BG_BACKOFF_MIN
+    } else {
+        (cur * 2).min(BG_BACKOFF_MAX)
+    }
+}
+
 pub(crate) struct DbInner {
     pub(crate) weak_self: Weak<DbInner>,
     pub(crate) opts: Options,
@@ -340,6 +410,7 @@ pub(crate) struct DbInner {
     /// checkpoints without a mutex hit per write.
     pub(crate) wal_bytes_est: AtomicI64,
 
+    pub(crate) bg: Mutex<BgState>,
     pub(crate) flush_sig: Signal,
     pub(crate) compact_sig: Signal,
     pub(crate) sweep_sig: Signal,
@@ -353,16 +424,81 @@ struct Workers {
     compact_jh: Option<JoinHandle<()>>,
 }
 
+fn clone_faze_err(e: &FazeError) -> FazeError {
+    match e {
+        FazeError::NotFound => FazeError::NotFound,
+        FazeError::Conflict => FazeError::Conflict,
+        FazeError::Closed => FazeError::Closed,
+        FazeError::Busy => FazeError::Busy,
+        FazeError::Locked(s) => FazeError::Locked(s.clone()),
+        FazeError::Corrupt(s) => FazeError::Corrupt(s.clone()),
+        FazeError::Format(s) => FazeError::Format(s.clone()),
+        FazeError::Encrypted(s) => FazeError::Encrypted(s.clone()),
+        FazeError::WrongKey(s) => FazeError::WrongKey(s.clone()),
+        FazeError::Io(ioe) => FazeError::Io(std::io::Error::new(ioe.kind(), ioe.to_string())),
+        FazeError::Other(s) => FazeError::Other(s.clone()),
+    }
+}
+
+/// Close lifecycle. `Closing` exists so a concurrent second `close()`
+/// waits for the teardown (worker joins, WAL/vlog close, unlock) to
+/// finish and then returns the same result, instead of reporting
+/// success while the directory is still locked and files are open.
+enum CloseState {
+    Open,
+    Closing,
+    Done(Option<FazeError>),
+}
+
 struct DbHandle {
     inner: Arc<DbInner>,
     workers: Mutex<Workers>,
+    close_state: Mutex<CloseState>,
+    close_cv: Condvar,
 }
 
 impl DbHandle {
     fn close(&self) -> Result<()> {
-        if self.inner.closed.swap(true, AtomOrd::AcqRel) {
-            return Ok(());
+        {
+            let mut st = self.close_state.lock();
+            loop {
+                match &*st {
+                    CloseState::Open => {
+                        *st = CloseState::Closing;
+                        break;
+                    }
+                    CloseState::Closing => {
+                        self.close_cv.wait(&mut st);
+                    }
+                    CloseState::Done(err) => {
+                        return match err {
+                            Some(e) => Err(clone_faze_err(e)),
+                            None => Ok(()),
+                        };
+                    }
+                }
+            }
         }
+        // A panicking teardown must not leave concurrent closers
+        // waiting on a state that never reaches Done.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.close_inner()));
+        {
+            let mut st = self.close_state.lock();
+            *st = CloseState::Done(match &res {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(clone_faze_err(e)),
+                Err(_) => Some(FazeError::Other("faze: close panicked".into())),
+            });
+        }
+        self.close_cv.notify_all();
+        match res {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    fn close_inner(&self) -> Result<()> {
+        self.inner.closed.store(true, AtomOrd::Release);
         self.inner.stop_workers.store(true, AtomOrd::Release);
         self.inner.sweep_sig.wake_all();
         self.inner.flush_sig.wake_all();
@@ -378,11 +514,11 @@ impl DbHandle {
         if let Some(jh) = flush_jh {
             let _ = jh.join();
         }
-        self.inner.flush_oldest();
+        let _ = self.inner.flush_oldest();
         if let Some(jh) = compact_jh {
             let _ = jh.join();
         }
-        self.inner.run_compaction();
+        let _ = self.inner.run_compaction_forced();
 
         let _st = self.inner.mu.write();
         {
@@ -392,12 +528,6 @@ impl DbHandle {
             }
             pool.clear();
             self.inner.reader_count.store(0, AtomOrd::Relaxed);
-        }
-        {
-            let mut lf_guard = self.inner.lock_file.lock();
-            if let Some(lf) = lf_guard.take() {
-                let _ = fcntl_lock(&lf, libc::F_UNLCK as libc::c_short);
-            }
         }
         let mut first_err: Option<FazeError> = None;
         {
@@ -412,6 +542,15 @@ impl DbHandle {
         }
         if let Some(ref vl) = self.inner.vlog {
             vl.close();
+        }
+        // Release the directory lock last: unlocking before the WAL
+        // and vlog are closed lets a new opener replay and sweep
+        // while this handle is still writing or syncing.
+        {
+            let mut lf_guard = self.inner.lock_file.lock();
+            if let Some(lf) = lf_guard.take() {
+                let _ = fcntl_lock(&lf, libc::F_UNLCK as libc::c_short);
+            }
         }
         match first_err {
             Some(e) => Err(e),
@@ -435,6 +574,21 @@ impl DB {
     pub fn open(mut opts: Options) -> Result<Self> {
         opts.fill();
         fs::create_dir_all(&opts.dir)?;
+        // Take the directory lock before reading any state. Reading
+        // the manifest first races a concurrent opener or a closing
+        // handle: the manifest snapshot can predate the other
+        // handle's flush/compaction, and the orphan sweep below
+        // would then delete SSTs that are live in the newer
+        // manifest. On any later open error `lf` drops, which
+        // releases the fcntl lock.
+        let lf = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(opts.dir.join("LOCK"))?;
+        if fcntl_lock(&lf, libc::F_WRLCK as libc::c_short).is_err() {
+            return Err(FazeError::Locked(opts.dir.display().to_string()));
+        }
         let mut m = read_manifest(&opts.dir, opts.encryption.as_deref())
             .map_err(|e| match e {
                 FazeError::Corrupt(msg) => FazeError::Corrupt(format!("faze: manifest: {}", msg)),
@@ -453,15 +607,6 @@ impl DB {
         }
 
         let streams_before_open = fs::metadata(opts.dir.join(STREAM_MARKER_FILE)).is_ok();
-
-        let lf = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(opts.dir.join("LOCK"))?;
-        if fcntl_lock(&lf, libc::F_WRLCK as libc::c_short).is_err() {
-            return Err(FazeError::Locked(opts.dir.display().to_string()));
-        }
 
         let vlog_threshold_on = opts.value_log_threshold > 0;
         let mut vlog_live_opt: Option<HashMap<u32, i64>> = None;
@@ -494,13 +639,25 @@ impl DB {
         let mut mem = Arc::new(Memtable::new());
         let mut replay_flushed = false;
         let mut max_seq = m.max_seq;
+        // The manifest's max_seq is the visible watermark at the
+        // moment its vlog_live was copied, and a commit adds its
+        // vlog reference under the state lock before completing its
+        // sequence, so every record at or below max_seq already has
+        // its reference counted in the manifest. Replay must only
+        // add references for newer records: adding for all of them
+        // double-counted every already-flushed (or merely
+        // manifest-saved) record on each reopen, inflating live
+        // bytes until the file could never be reclaimed.
+        let manifest_max_seq = m.max_seq;
         let mut mem_vlog_ref = 0i64;
         let good = wal::replay_each(&wal_path, opts.encryption.as_deref(), |r| {
             for e in &r.entries {
                 if e.kind == KIND_VPUT && e.value.len() == 16 {
                     if let Some(p) = VLogPtr::parse(&e.value) {
-                        let map = vlog_live_opt.get_or_insert_with(HashMap::new);
-                        *map.entry(p.fid).or_insert(0) += p.len as i64;
+                        if e.seq > manifest_max_seq {
+                            let map = vlog_live_opt.get_or_insert_with(HashMap::new);
+                            *map.entry(p.fid).or_insert(0) += p.len as i64;
+                        }
                         mem_vlog_ref += p.len as i64;
                     }
                 }
@@ -515,6 +672,7 @@ impl DB {
                     m.levels[0].insert(0, name);
                     replay_flushed = true;
                     mem = Arc::new(Memtable::new());
+                    mem_vlog_ref = 0;
                 }
             }
             if r.seq > max_seq {
@@ -525,15 +683,22 @@ impl DB {
         // Clamp live vlog accounting to what the files actually hold: a tail
         // that never landed (fsync lying through a hard kill) otherwise leaves
         // live counts pointing past EOF, and reads of those pointers error
-        // instead of falling back to an older version.
+        // instead of falling back to an older version. Live counts are
+        // plaintext value bytes, so clamp against plaintext capacity,
+        // not raw file size: clamping to file size mixed units and
+        // left frame and seal overhead in the count as a residue no
+        // drop could subtract, blocking reclamation.
         if let Some(vl) = &vlog_opt {
             if let Some(live) = vlog_live_opt.as_mut() {
-                let sizes = vl.file_sizes();
+                let capacities = vl.file_live_capacities();
                 let mut clamped: Vec<String> = Vec::new();
-                live.retain(|&fid, bytes| match sizes.get(&fid) {
-                    Some(&size) if size < *bytes => {
-                        clamped.push(format!("vlog-{:06}.log: {} -> {} bytes", fid, bytes, size));
-                        *bytes = size;
+                live.retain(|&fid, bytes| match capacities.get(&fid) {
+                    Some(&capacity) if capacity < *bytes => {
+                        clamped.push(format!(
+                            "vlog-{:06}.log: {} -> {} bytes",
+                            fid, bytes, capacity
+                        ));
+                        *bytes = capacity;
                         true
                     }
                     Some(_) => true,
@@ -630,6 +795,7 @@ impl DB {
             ckpt_mu: RwLock::new(()),
             ckpt_wanted: AtomicBool::new(false),
             wal_bytes_est: AtomicI64::new(0),
+            bg: Mutex::new(BgState::new()),
             flush_sig: Signal::new(),
             compact_sig: Signal::new(),
             sweep_sig: Signal::new(),
@@ -665,6 +831,8 @@ impl DB {
         Ok(Self {
             handle: Arc::new(DbHandle {
                 inner,
+                close_state: Mutex::new(CloseState::Open),
+                close_cv: Condvar::new(),
                 workers: Mutex::new(Workers {
                     sweep_jh: Some(sweep_jh),
                     flush_jh: Some(flush_jh),
@@ -739,6 +907,15 @@ impl DB {
         DbIterator::new_db(Arc::clone(&self.handle.inner), start, end, true)
     }
 
+    /// Iterator over entries as stored: a separated value yields
+    /// kind KIND_VPUT with its 16 byte value-log pointer instead
+    /// of the resolved value. For audit and accounting tooling
+    /// that needs the live pointer set; normal readers want
+    /// new_iterator.
+    pub fn new_raw_iterator(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> DbIterator {
+        DbIterator::new_db_raw(Arc::clone(&self.handle.inner), start, end)
+    }
+
     pub fn compact_full(&self) {
         self.handle.inner.compact_full();
     }
@@ -797,11 +974,148 @@ impl DbInner {
         }
     }
 
+    /// Whether a value of this length is stored in the value log
+    /// (the WAL/memtable/SST carry a 16 byte pointer instead).
+    /// Empty values always stay inline: they are a real value, not
+    /// a tombstone, and separating them would waste a vlog frame.
+    #[inline]
+    pub(crate) fn separates_value(&self, kind: u8, value_len: usize) -> bool {
+        kind == KIND_PUT
+            && value_len > 0
+            && self.vlog.is_some()
+            && (value_len as i64) >= self.opts.value_log_threshold
+    }
+
+    /// Validate one write's key/value lengths before anything is
+    /// claimed or written. See core::validate_entry_lengths.
+    pub(crate) fn validate_write(
+        &self,
+        key_len: usize,
+        value_len: usize,
+        kind: u8,
+    ) -> Result<()> {
+        let separated = self.separates_value(kind, value_len);
+        let payload = crate::core::validate_entry_lengths(
+            key_len,
+            value_len,
+            kind,
+            separated,
+            self.enc.is_some(),
+        )?;
+        crate::core::validate_record_lengths(1, payload, self.enc.is_some())
+    }
+
+    /// Validate a whole batch before any entry is written (in
+    /// particular before any value-log append), so an oversize
+    /// batch fails with nothing applied.
+    pub(crate) fn validate_batch(&self, entries: &[Entry]) -> Result<()> {
+        let mut payload = 0usize;
+        for e in entries {
+            let separated = self.separates_value(e.kind, e.value.len());
+            let n = crate::core::validate_entry_lengths(
+                e.key.len(),
+                e.value.len(),
+                e.kind,
+                separated,
+                self.enc.is_some(),
+            )?;
+            payload = payload
+                .checked_add(n)
+                .ok_or_else(|| FazeError::Other("faze: write batch is too large".into()))?;
+        }
+        crate::core::validate_record_lengths(entries.len(), payload, self.enc.is_some())
+    }
+
+    pub(crate) fn record_flush_error(&self, e: &FazeError) -> Duration {
+        let mut bg = self.bg.lock();
+        bg.flush_failures += 1;
+        bg.last_flush_error = Some(e.to_string());
+        bg.flush_backoff = next_backoff(bg.flush_backoff);
+        bg.flush_retry_at = Some(Instant::now() + bg.flush_backoff);
+        let backoff = bg.flush_backoff;
+        drop(bg);
+        self.logf(&format!(
+            "flush failed (retrying after {:?}): {}",
+            backoff, e
+        ));
+        eprintln!("faze: flush failed (retrying after {:?}): {}", backoff, e);
+        backoff
+    }
+
+    pub(crate) fn record_compaction_error(&self, e: &FazeError) -> Duration {
+        let mut bg = self.bg.lock();
+        bg.compaction_failures += 1;
+        bg.last_compaction_error = Some(e.to_string());
+        bg.compaction_backoff = next_backoff(bg.compaction_backoff);
+        bg.compaction_retry_at = Some(Instant::now() + bg.compaction_backoff);
+        let backoff = bg.compaction_backoff;
+        drop(bg);
+        self.logf(&format!(
+            "compaction failed (retrying after {:?}): {}",
+            backoff, e
+        ));
+        eprintln!(
+            "faze: compaction failed (retrying after {:?}): {}",
+            backoff, e
+        );
+        backoff
+    }
+
+    pub(crate) fn clear_flush_error(&self) {
+        let mut bg = self.bg.lock();
+        bg.last_flush_error = None;
+        bg.flush_backoff = Duration::ZERO;
+        bg.flush_retry_at = None;
+    }
+
+    pub(crate) fn clear_compaction_error(&self) {
+        let mut bg = self.bg.lock();
+        bg.last_compaction_error = None;
+        bg.compaction_backoff = Duration::ZERO;
+        bg.compaction_retry_at = None;
+    }
+
+    /// Remaining flush backoff, zero when a retry may run now.
+    pub(crate) fn flush_backoff_remaining(&self) -> Duration {
+        let bg = self.bg.lock();
+        match bg.flush_retry_at {
+            Some(at) => at.saturating_duration_since(Instant::now()),
+            None => Duration::ZERO,
+        }
+    }
+
+    /// Remaining compaction backoff, zero when a retry may run now.
+    pub(crate) fn compaction_backoff_remaining(&self) -> Duration {
+        let bg = self.bg.lock();
+        match bg.compaction_retry_at {
+            Some(at) => at.saturating_duration_since(Instant::now()),
+            None => Duration::ZERO,
+        }
+    }
+
     #[inline]
     pub(crate) fn register_snap(&self, seq: u64) -> u64 {
         let id = self.next_snap_id.fetch_add(1, AtomOrd::Relaxed);
         self.snap_mu.lock().push((id, seq));
         id
+    }
+
+    /// Capture the visible sequence and register a pin at it
+    /// atomically with respect to min_active_seq. Loading the
+    /// sequence first and registering afterwards left a window
+    /// where compaction saw no pin, used the newer visible
+    /// sequence as its floor, and dropped versions the snapshot
+    /// was about to read. Holding snap_mu across both steps closes
+    /// it: min_active_seq holds the same lock while it loads the
+    /// visible sequence and scans the pins, so it either sees this
+    /// pin or runs entirely before the capture, in which case the
+    /// captured sequence is at or past the floor it used.
+    pub(crate) fn pin_snapshot(&self) -> (u64, u64) {
+        let id = self.next_snap_id.fetch_add(1, AtomOrd::Relaxed);
+        let mut g = self.snap_mu.lock();
+        let seq = self.visible_seq.load(AtomOrd::Acquire);
+        g.push((id, seq));
+        (id, seq)
     }
 
     #[inline]
@@ -863,6 +1177,27 @@ impl DbInner {
         let _ = &mut st;
     }
 
+    /// Put a WAL handle back after a failed `recover`. If even that
+    /// fails there is no safe way to keep serving writes, so mark
+    /// the DB closed: operations fail with `Closed` and `close()`
+    /// still runs the full teardown (it is gated by the handle's
+    /// close state, not by this flag), after which the directory
+    /// can be reopened.
+    fn restore_wal_or_close(&self, wal_path: &Path) {
+        match self.reopen_wal(wal_path) {
+            Ok(w) => {
+                *self.wal.write() = Some(Arc::new(w));
+            }
+            Err(e) => {
+                self.logf(&format!(
+                    "recover failed and the wal could not be reopened ({}); marking closed",
+                    e
+                ));
+                self.closed.store(true, AtomOrd::Release);
+            }
+        }
+    }
+
     pub fn recover(&self) -> Result<()> {
         if self.closed.load(AtomOrd::Acquire) {
             return Err(FazeError::Closed);
@@ -873,31 +1208,54 @@ impl DbInner {
         }
         let _fm = self.flush_mu.lock();
         let mut st = self.mu.write();
+        let wal_path = wal::segment_path(&self.opts.dir);
 
-        if let Some(old_wal) = self.wal.write().take() {
-            let _ = old_wal.close();
+        // Failure contract: the pre-recover state (memtable, levels,
+        // seq watermarks, vlog accounting) is left untouched and the
+        // partially replayed memtable is discarded, so a failed
+        // recover is retryable once the cause is fixed. The WAL
+        // handle is always restored, or the DB is marked closed.
+        // Previously a replay error returned with wal = None, which
+        // bricked writes until reopen while reads kept serving the
+        // un-reset state.
+        let old_wal = self.wal.write().take();
+        if let Some(old_wal) = old_wal {
+            if let Err(e) = old_wal.close() {
+                self.restore_wal_or_close(&wal_path);
+                return Err(e);
+            }
         }
 
-        let wal_path = wal::segment_path(&self.opts.dir);
         let mem = Arc::new(Memtable::new());
         let mut n = 0usize;
-        let good = wal::replay_each(&wal_path, self.enc.as_deref(), |r| {
+        let good = match wal::replay_each(&wal_path, self.enc.as_deref(), |r| {
             n += 1;
             for e in &r.entries {
                 mem.put(&e.key, &e.value, e.seq, e.kind, e.write_time);
             }
             Ok(())
-        })?;
+        }) {
+            Ok(good) => good,
+            Err(e) => {
+                self.restore_wal_or_close(&wal_path);
+                return Err(e);
+            }
+        };
         if good < wal::wal_size(&wal_path) {
             if let Err(err) = wal::truncate_to(&wal_path, good) {
-                if let Ok(w) = self.reopen_wal(&wal_path) {
-                    *self.wal.write() = Some(Arc::new(w));
-                }
+                self.restore_wal_or_close(&wal_path);
                 return Err(FazeError::Other(format!("faze: wal truncate: {}", err)));
             }
         }
-        let w = self.reopen_wal(&wal_path)?;
-        *self.wal.write() = Some(Arc::new(w));
+        match self.reopen_wal(&wal_path) {
+            Ok(w) => {
+                *self.wal.write() = Some(Arc::new(w));
+            }
+            Err(e) => {
+                self.closed.store(true, AtomOrd::Release);
+                return Err(e);
+            }
+        }
         st.mem = mem;
         self.logf(&format!(
             "recover: {} wal records replayed, tail truncated to {} bytes",
@@ -917,10 +1275,18 @@ impl DbInner {
         Ok(w)
     }
 
+    /// Store a value. An empty value is a real value, distinct
+    /// from a tombstone: `get` returns `Ok` with zero bytes and
+    /// `has` returns true, through the WAL, memtable, SSTs, and
+    /// compaction, exactly as a batch entry with KIND_PUT and an
+    /// empty value always behaved. Use `delete` to remove a key.
+    /// Oversize keys and values are rejected before anything is
+    /// written; see ARCHITECTURE.md for the limits.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         if self.closed.load(AtomOrd::Acquire) {
             return Err(FazeError::Closed);
         }
+        self.validate_write(key.len(), value.len(), KIND_PUT)?;
         let read_seq = self.visible_seq.load(AtomOrd::Acquire);
         let seq = {
             let mut cm = self.commit_mu.lock();
@@ -943,8 +1309,7 @@ impl DbInner {
             seq
         };
 
-        let kind = if value.is_empty() { KIND_TOMB } else { KIND_PUT };
-        let res = self.arc_self().commit_single(key, value, seq, kind, 0);
+        let res = self.arc_self().commit_single(key, value, seq, KIND_PUT, 0);
         self.applying.fetch_sub(1, AtomOrd::AcqRel);
         if let Err(err) = res {
             let mut cm = self.commit_mu.lock();
@@ -1398,6 +1763,13 @@ impl DbInner {
             tombstone_bytes: 0,
             ..Default::default()
         };
+        {
+            let bg = self.bg.lock();
+            s.flush_failures = bg.flush_failures;
+            s.compaction_failures = bg.compaction_failures;
+            s.last_flush_error = bg.last_flush_error.clone();
+            s.last_compaction_error = bg.last_compaction_error.clone();
+        }
         if let Some(ref vl) = self.vlog {
             let files = vl.files();
             s.vlog_files = files.len();
@@ -1615,6 +1987,26 @@ impl DbInner {
         }
     }
 
+    /// Collect a drop unless a kept entry for the same key holds
+    /// the identical pointer. Duplicate copies of one entry (WAL
+    /// replay after flush, then a second flush) share a single
+    /// counted reference, so dropping the duplicate must not
+    /// decrement it while the kept copy still points there.
+    pub(crate) fn collect_vlog_drop_unless_kept(
+        kind: u8,
+        val: &[u8],
+        kept: &[VLogPtr],
+        drops: &mut Vec<VLogPtr>,
+    ) {
+        if kind == KIND_VPUT && val.len() == 16 {
+            if let Some(p) = VLogPtr::parse(val) {
+                if !kept.contains(&p) {
+                    drops.push(p);
+                }
+            }
+        }
+    }
+
     /// Apply collected vlog reference drops in one state-lock acquisition,
     /// deleting files whose live count reaches zero (the active file is
     /// kept at zero for retry_vlog_deletes to reclaim after it rolls).
@@ -1734,7 +2126,17 @@ pub(crate) fn fcntl_lock(f: &File, typ: libc::c_short) -> std::io::Result<()> {
         l_len: 0,
         l_pid: 0,
     };
-    let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &fl) };
+    // OFD locks on Linux: classic POSIX locks are per-process, so a
+    // second DB::open in the same process would not conflict, and
+    // closing its LOCK fd would silently release the first handle's
+    // lock. OFD locks are per open-file-description and conflict
+    // within a process too. macOS has no OFD locks; it keeps the
+    // per-process POSIX semantics.
+    #[cfg(target_os = "linux")]
+    let cmd = libc::F_OFD_SETLK;
+    #[cfg(not(target_os = "linux"))]
+    let cmd = libc::F_SETLK;
+    let rc = unsafe { libc::fcntl(f.as_raw_fd(), cmd, &fl) };
     if rc == 0 {
         Ok(())
     } else {

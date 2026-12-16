@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use faze::core::{EntryRef, KIND_PUT};
 use faze::memtable::Memtable;
-use faze::server::Server;
+use faze::server::{ScanCursor, Server};
 use faze::sst::{Reader, Writer};
 use faze::wal::{self, RecordRef, WAL};
 use faze::{EncryptionConfig, Options, DB};
@@ -601,14 +601,14 @@ fn run_all(filter: Option<&str>) -> Vec<BenchResult> {
         if matches("BenchmarkServerScanPage100") {
             let mut bw = BufWriter::new(io::sink());
             results.push(bench_loop("BenchmarkServerScanPage100", dur, 5000, |_| {
-                assert!(srv.scan_reply(&mut bw, 0, "*", 100));
+                assert!(srv.scan_reply(&mut bw, &ScanCursor::Start, b"*", 100));
                 bw.flush().unwrap();
             }));
         }
         if matches("BenchmarkServerKeysAll") {
             let mut bw = BufWriter::new(io::sink());
             results.push(bench_loop("BenchmarkServerKeysAll", dur, 50, |_| {
-                assert!(srv.keys_reply(&mut bw, "*"));
+                assert!(srv.keys_reply(&mut bw, b"*"));
                 bw.flush().unwrap();
             }));
         }

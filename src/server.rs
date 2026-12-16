@@ -150,7 +150,14 @@ impl Server {
                 let _ = resp::write_simple(w, "OK");
                 false
             }
-            "RESET" => simple(w, "RESET"),
+            "RESET" => {
+                // Redis RESET drops authentication and the client
+                // name; keeping auth would leave a pooled
+                // connection authenticated for its next user.
+                c.authed = false;
+                c.name.clear();
+                simple(w, "RESET")
+            }
             "SELECT" => {
                 if cmd.args.len() != 1 {
                     return wrong_arity(w, "SELECT");
@@ -163,27 +170,7 @@ impl Server {
                     _ => errf(w, "ERR", "faze has a single database; SELECT 0 only"),
                 }
             }
-            "HELLO" => {
-                if cmd.args.len() > 1 {
-                    return wrong_arity(w, "HELLO");
-                }
-                if cmd.args.len() == 1 {
-                    match std::str::from_utf8(&cmd.args[0])
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok())
-                    {
-                        Some(2) => {}
-                        _ => {
-                            return errf(
-                                w,
-                                "NOPROTO",
-                                "unsupported protocol version; faze-server speaks RESP2",
-                            );
-                        }
-                    }
-                }
-                self.hello(w, c)
-            }
+            "HELLO" => self.hello_command(cmd, w, c),
             "AUTH" => {
                 if cmd.args.len() != 1 && cmd.args.len() != 2 {
                     return wrong_arity(w, "AUTH");
@@ -195,8 +182,12 @@ impl Server {
                         "no password is configured; start faze-server with --password",
                     );
                 }
-                let pw = String::from_utf8_lossy(cmd.args.last().unwrap());
-                if pw != self.password {
+                let (user, pw): (&[u8], &[u8]) = if cmd.args.len() == 2 {
+                    (&cmd.args[0], &cmd.args[1])
+                } else {
+                    (b"default", &cmd.args[0])
+                };
+                if !self.check_password(user, pw) {
                     return errf(w, "WRONGPASS", "invalid username-password pair");
                 }
                 c.authed = true;
@@ -218,7 +209,12 @@ impl Server {
                     }
                 }
             }
-            "INFO" => self.info(w),
+            "INFO" => {
+                if cmd.args.len() > 1 {
+                    return wrong_arity(w, "INFO");
+                }
+                self.info(w)
+            }
             "DBSIZE" => match self.key_count() {
                 Ok(n) => int_reply(w, n),
                 Err(e) => engine_err(w, &e),
@@ -253,44 +249,48 @@ impl Server {
                 if cmd.args.len() != 2 {
                     return wrong_arity(w, "SETNX");
                 }
-                match self.key_exists(&cmd.args[0]) {
+                match self.setnx(&cmd.args[0], &cmd.args[1]) {
+                    Ok(true) => int_reply(w, 1),
+                    Ok(false) => int_reply(w, 0),
                     Err(e) => engine_err(w, &e),
-                    Ok(true) => int_reply(w, 0),
-                    Ok(false) => match self.db.put(&cmd.args[0], &cmd.args[1]) {
-                        Ok(()) => int_reply(w, 1),
-                        Err(e) => engine_err(w, &e),
-                    },
                 }
             }
             "MSET" => {
                 if cmd.args.is_empty() || cmd.args.len() % 2 != 0 {
                     return wrong_arity(w, "MSET");
                 }
-                for pair in cmd.args.chunks_exact(2) {
-                    if let Err(e) = self.db.put(&pair[0], &pair[1]) {
-                        return engine_err(w, &e);
-                    }
+                match self.mset(&cmd.args) {
+                    Ok(()) => simple(w, "OK"),
+                    Err(e) => engine_err(w, &e),
                 }
-                simple(w, "OK")
             }
             "MGET" => {
                 if cmd.args.is_empty() {
                     return wrong_arity(w, "MGET");
                 }
-                if resp::write_array_header(w, cmd.args.len()).is_err() {
-                    return false;
-                }
+                // Collect every result before writing the array
+                // header: an engine error mid-array would otherwise
+                // desync the connection, leaving the client parsing
+                // an error line as an array element and every later
+                // reply shifted.
+                let mut vals: Vec<Option<Vec<u8>>> = Vec::with_capacity(cmd.args.len());
                 for k in &cmd.args {
                     match self.db.get(k) {
-                        Ok(v) => {
-                            if resp::write_bulk(w, &v).is_err() {
-                                return false;
-                            }
-                        }
-                        Err(FazeError::NotFound) => {
-                            let _ = resp::write_null(w);
-                        }
+                        Ok(v) => vals.push(Some(v)),
+                        Err(FazeError::NotFound) => vals.push(None),
                         Err(e) => return engine_err(w, &e),
+                    }
+                }
+                if resp::write_array_header(w, vals.len()).is_err() {
+                    return false;
+                }
+                for v in &vals {
+                    let r = match v {
+                        Some(v) => resp::write_bulk(w, v),
+                        None => resp::write_null(w),
+                    };
+                    if r.is_err() {
+                        return false;
                     }
                 }
                 true
@@ -342,11 +342,10 @@ impl Server {
                 if cmd.args.len() != 1 {
                     return wrong_arity(w, "KEYS");
                 }
-                let pat = String::from_utf8_lossy(&cmd.args[0]);
-                self.keys_reply(w, &pat)
+                self.keys_reply(w, &cmd.args[0])
             }
             "SCAN" => match parse_scan_args(&cmd.args) {
-                Ok((cursor, pat, count)) => self.scan_reply(w, cursor, &pat, count),
+                Ok((cursor, pat, count)) => self.scan_reply(w, &cursor, &pat, count),
                 Err(msg) => errf(w, "ERR", &msg),
             },
             "STATS" => {
@@ -376,23 +375,114 @@ impl Server {
         self.db.has(key)
     }
 
-    fn delete_keys(&self, keys: &[Vec<u8>]) -> crate::core::Result<i64> {
-        let mut deleted = 0i64;
-        for k in keys {
-            if self.key_exists(k)? {
-                self.db.delete(k)?;
-                deleted += 1;
-            }
+    /// Constant-time password check. Both sides are hashed first
+    /// so the comparison loop runs over a fixed length and leaks
+    /// neither the password length nor a matching prefix through
+    /// timing. Only the default user exists.
+    fn check_password(&self, user: &[u8], pw: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
+        let user_ok = user == b"default";
+        let a = Sha256::digest(pw);
+        let b = Sha256::digest(self.password.as_bytes());
+        let mut diff = 0u8;
+        for i in 0..a.len() {
+            diff |= a[i] ^ b[i];
         }
-        Ok(deleted)
+        user_ok && diff == 0
     }
 
-    pub fn keys_reply<W: Write>(&self, w: &mut W, pattern: &str) -> bool {
+    /// SETNX as one transaction: the existence check is in the
+    /// read set, so a concurrent write to the key conflicts at
+    /// commit and the retry observes it. Exactly one of two racing
+    /// SETNX calls on a fresh key reports 1.
+    fn setnx(&self, key: &[u8], value: &[u8]) -> crate::core::Result<bool> {
+        loop {
+            let t = self.db.new_txn();
+            match t.get(key) {
+                Ok(_) => {
+                    let _ = t.rollback();
+                    return Ok(false);
+                }
+                Err(FazeError::NotFound) => {}
+                Err(e) => {
+                    let _ = t.rollback();
+                    return Err(e);
+                }
+            }
+            t.set(key, value)?;
+            match t.commit() {
+                Ok(()) => return Ok(true),
+                Err(FazeError::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// MSET as one transaction: all pairs land in a single batch
+    /// under one sequence, or none do. A concurrent write to any
+    /// of the keys conflicts and the whole batch retries.
+    fn mset(&self, args: &[Vec<u8>]) -> crate::core::Result<()> {
+        loop {
+            let t = self.db.new_txn();
+            for pair in args.chunks_exact(2) {
+                if let Err(e) = t.set(&pair[0], &pair[1]) {
+                    let _ = t.rollback();
+                    return Err(e);
+                }
+            }
+            match t.commit() {
+                Ok(()) => return Ok(()),
+                Err(FazeError::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// DEL/UNLINK as one transaction: existence is read inside
+    /// the transaction and the deletes commit atomically, so the
+    /// count is the number of keys this call actually removed,
+    /// even when another connection deletes the same keys
+    /// concurrently (the loser conflicts, retries, and counts 0).
+    /// A key listed twice counts once.
+    fn delete_keys(&self, keys: &[Vec<u8>]) -> crate::core::Result<i64> {
+        loop {
+            let t = self.db.new_txn();
+            let mut deleted = 0i64;
+            let mut failed: Option<FazeError> = None;
+            for k in keys {
+                match t.get(k) {
+                    Ok(_) => {
+                        if let Err(e) = t.delete(k) {
+                            failed = Some(e);
+                            break;
+                        }
+                        deleted += 1;
+                    }
+                    Err(FazeError::NotFound) => {}
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = failed {
+                let _ = t.rollback();
+                return Err(e);
+            }
+            match t.commit() {
+                Ok(()) => return Ok(deleted),
+                Err(FazeError::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn keys_reply<W: Write>(&self, w: &mut W, pattern: &[u8]) -> bool {
         let mut it = self.db.new_key_iterator(None, None);
         let mut keys: Vec<Vec<u8>> = Vec::new();
         while it.next() {
             let e = it.entry().unwrap();
-            if pattern == "*" || glob_match(pattern.as_bytes(), e.key) {
+            if pattern == b"*" || glob_match(pattern, e.key) {
                 keys.push(e.key.to_vec());
             }
         }
@@ -410,36 +500,86 @@ impl Server {
         true
     }
 
-    pub fn scan_reply<W: Write>(&self, w: &mut W, cursor: usize, pattern: &str, count: usize) -> bool {
-        let mut it = self.db.new_key_iterator(None, None);
+    /// SCAN with a key-based cursor. The cursor the server hands
+    /// back is "k:" plus the hex of the last examined key, and the
+    /// next page seeks straight to it instead of re-walking the
+    /// keyspace from the start, so a full walk is O(n) pages of
+    /// work rather than O(n^2) positional skipping. "0" starts a
+    /// walk and is returned when it ends. A plain integer cursor
+    /// from an older server is still accepted with its old
+    /// positional meaning, so a walk in progress across an upgrade
+    /// finishes; new pages always return key cursors. Keys
+    /// inserted behind the cursor during a walk may be missed and
+    /// keys inserted ahead of it may appear, the usual SCAN
+    /// guarantee; a key present for the whole walk is returned
+    /// exactly once. COUNT is a page-size hint capped at
+    /// SCAN_COUNT_MAX matching keys per page.
+    pub fn scan_reply<W: Write>(&self, w: &mut W, cursor: &ScanCursor, pattern: &[u8], count: usize) -> bool {
+        let count = count.min(SCAN_COUNT_MAX);
+        let (start, skip_pos, resume_after): (Option<Vec<u8>>, usize, Option<Vec<u8>>) =
+            match cursor {
+                ScanCursor::Start => (None, 0, None),
+                ScanCursor::AfterKey(k) => (Some(k.clone()), 0, Some(k.clone())),
+                ScanCursor::LegacyPos(n) => (None, *n, None),
+            };
+        let mut it = self.db.new_key_iterator(start.as_deref(), None);
         let mut page: Vec<Vec<u8>> = Vec::with_capacity(count.min(1024));
         let mut pos = 0usize;
-        let mut next = 0usize;
+        let mut examined = 0usize;
+        let mut last_examined: Option<Vec<u8>> = None;
+        let mut more = false;
         while it.next() {
-            if pos < cursor {
-                pos += 1;
-                continue;
-            }
             let e = it.entry().unwrap();
-            if pattern != "*" && !pattern.is_empty() && !glob_match(pattern.as_bytes(), e.key) {
+            if let Some(ref resume) = resume_after {
+                if e.key <= resume.as_slice() {
+                    continue;
+                }
+            }
+            if pos < skip_pos {
                 pos += 1;
+                last_examined = Some(e.key.to_vec());
                 continue;
             }
-            if page.len() >= count {
-                next = pos;
+            // COUNT bounds both the page and the keys examined
+            // to fill it, so a rare MATCH cannot make one call
+            // walk the whole keyspace; the cursor advances past
+            // the examined keys and the client loops.
+            if page.len() >= count || examined >= count {
+                // One more key exists past this page. The cursor
+                // points at the last key this page examined, so
+                // the next page re-examines from just after it and
+                // nothing is skipped or repeated.
+                more = true;
                 break;
             }
-            page.push(e.key.to_vec());
+            last_examined = Some(e.key.to_vec());
+            examined += 1;
             pos += 1;
+            if pattern == b"*" || pattern.is_empty() || glob_match(pattern, e.key) {
+                page.push(e.key.to_vec());
+            }
         }
         if let Some(e) = it.take_err() {
             return engine_err(w, &e);
         }
+        // A page that filled exactly at the end of the keyspace
+        // has more == false and ends the walk with cursor 0. A
+        // page that examined keys but matched none still advances
+        // the cursor past them.
+        let next = if more {
+            match &last_examined {
+                Some(k) => format!("k:{}", hex_encode(k)),
+                None => "0".to_string(),
+            }
+        } else {
+            "0".to_string()
+        };
         if resp::write_array_header(w, 2).is_err() {
             return false;
         }
-        let next_s = next.to_string();
-        let _ = resp::write_bulk_str(w, &next_s);
+        if resp::write_bulk_str(w, &next).is_err() {
+            return false;
+        }
         if resp::write_array_header(w, page.len()).is_err() {
             return false;
         }
@@ -491,21 +631,15 @@ impl Server {
             if cmd.args.len() != 2 {
                 return wrong_arity(w, "CONFIG GET");
             }
-            let pat = String::from_utf8_lossy(&cmd.args[1]);
-            let params = [
-                ("maxmemory", "0"),
-                ("maxmemory-policy", "noeviction"),
-                ("databases", "1"),
-                ("save", ""),
-                ("appendonly", "no"),
-                ("dir", self.dir.as_str()),
-                ("timeout", "0"),
-            ];
-            let matched: Vec<(&str, &str)> = params
+            let pat = &cmd.args[1];
+            let mut matched: Vec<(&str, &str)> = CONFIG_PARAMS
                 .iter()
                 .copied()
-                .filter(|(k, _)| pat == "*" || glob_match(pat.as_bytes(), k.as_bytes()))
+                .filter(|(k, _)| pat == b"*" || glob_match(pat, k.as_bytes()))
                 .collect();
+            if pat == b"*" || glob_match(pat, b"dir") {
+                matched.push(("dir", self.dir.as_str()));
+            }
             if resp::write_array_header(w, matched.len() * 2).is_err() {
                 return false;
             }
@@ -515,12 +649,30 @@ impl Server {
             }
             true
         } else if sub.eq_ignore_ascii_case("SET") {
-            if cmd.args.len() < 3 {
+            if cmd.args.len() < 3 || cmd.args.len() % 2 == 0 {
                 return wrong_arity(w, "CONFIG SET");
             }
-            simple(w, "OK")
-        } else if sub.eq_ignore_ascii_case("RESETSTAT") || sub.eq_ignore_ascii_case("REWRITE") {
-            simple(w, "OK")
+            // No parameter is settable at runtime. Say so instead
+            // of replying OK for a change that never happened.
+            let name = String::from_utf8_lossy(&cmd.args[1]).into_owned();
+            if name.eq_ignore_ascii_case("dir")
+                || CONFIG_PARAMS.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name))
+            {
+                errf(
+                    w,
+                    "ERR",
+                    &format!(
+                        "CONFIG SET {} is not supported: faze-server parameters are fixed at startup",
+                        name
+                    ),
+                )
+            } else {
+                errf(w, "ERR", &format!("unknown CONFIG parameter {:?}", name))
+            }
+        } else if sub.eq_ignore_ascii_case("RESETSTAT") {
+            errf(w, "ERR", "CONFIG RESETSTAT is not supported: faze-server keeps no resettable statistics")
+        } else if sub.eq_ignore_ascii_case("REWRITE") {
+            errf(w, "ERR", "CONFIG REWRITE is not supported: faze-server has no config file")
         } else {
             errf(w, "ERR", &format!("unknown CONFIG subcommand {:?}", sub))
         }
@@ -531,7 +683,7 @@ impl Server {
         let mut b = String::with_capacity(512);
         let _ = write!(
             b,
-            "# Server\r\nfaze_version:{}\r\nrust_version:1.100\r\nredis_compat:resp2\r\nprocess_id:{}\r\nuptime_in_seconds:{}\r\n# Storage\r\n",
+            "# Server\r\nfaze_version:{}\r\nredis_compat:resp2\r\nprocess_id:{}\r\nuptime_in_seconds:{}\r\n# Storage\r\n",
             VERSION,
             std::process::id(),
             self.started.elapsed().as_secs()
@@ -548,37 +700,163 @@ impl Server {
         bulk(w, b.as_bytes())
     }
 
+    fn hello_command<W: Write>(&self, cmd: &Command, w: &mut W, c: &mut ConnState) -> bool {
+        // HELLO [proto] [AUTH user pass] [SETNAME name]
+        let mut i = 0usize;
+        if i < cmd.args.len() {
+            if let Ok(n) = std::str::from_utf8(&cmd.args[i])
+                .unwrap_or("")
+                .parse::<i64>()
+            {
+                if n != 2 {
+                    return errf(
+                        w,
+                        "NOPROTO",
+                        "unsupported protocol version; faze-server speaks RESP2",
+                    );
+                }
+                i += 1;
+            }
+        }
+        let mut auth: Option<(&[u8], &[u8])> = None;
+        let mut setname: Option<&[u8]> = None;
+        while i < cmd.args.len() {
+            let opt = String::from_utf8_lossy(&cmd.args[i]);
+            if opt.eq_ignore_ascii_case("AUTH") {
+                if i + 2 >= cmd.args.len() {
+                    return errf(w, "ERR", "HELLO AUTH needs a username and password");
+                }
+                auth = Some((&cmd.args[i + 1], &cmd.args[i + 2]));
+                i += 3;
+            } else if opt.eq_ignore_ascii_case("SETNAME") {
+                if i + 1 >= cmd.args.len() {
+                    return errf(w, "ERR", "HELLO SETNAME needs a name");
+                }
+                setname = Some(&cmd.args[i + 1]);
+                i += 2;
+            } else {
+                return errf(w, "ERR", &format!("unknown HELLO option {:?}", opt));
+            }
+        }
+        if let Some((user, pw)) = auth {
+            if self.password.is_empty() {
+                return errf(
+                    w,
+                    "ERR",
+                    "no password is configured; start faze-server with --password",
+                );
+            }
+            if !self.check_password(user, pw) {
+                return errf(w, "WRONGPASS", "invalid username-password pair");
+            }
+            c.authed = true;
+        }
+        if let Some(name) = setname {
+            c.name = String::from_utf8_lossy(name).into_owned();
+        }
+        self.hello(w, c)
+    }
+
     fn hello<W: Write>(&self, w: &mut W, c: &ConnState) -> bool {
+        // Redis HELLO shape: a flat map where proto and id are
+        // integers and modules is an (empty) array, not bulk
+        // strings. Clients that type-check the reply reject the
+        // all-bulk form.
         if resp::write_array_header(w, 14).is_err() {
             return false;
         }
-        let id_s = c.id.to_string();
-        let pairs = [
-            ("server", "faze"),
-            ("version", VERSION),
-            ("proto", "2"),
-            ("id", id_s.as_str()),
-            ("mode", "standalone"),
-            ("role", "master"),
-            ("modules", ""),
-        ];
-        for (k, v) in pairs {
-            let _ = resp::write_bulk_str(w, k);
-            let _ = resp::write_bulk_str(w, v);
-        }
-        true
+        let _ = resp::write_bulk_str(w, "server");
+        let _ = resp::write_bulk_str(w, "faze");
+        let _ = resp::write_bulk_str(w, "version");
+        let _ = resp::write_bulk_str(w, VERSION);
+        let _ = resp::write_bulk_str(w, "proto");
+        let _ = resp::write_int(w, 2);
+        let _ = resp::write_bulk_str(w, "id");
+        let _ = resp::write_int(w, c.id as i64);
+        let _ = resp::write_bulk_str(w, "mode");
+        let _ = resp::write_bulk_str(w, "standalone");
+        let _ = resp::write_bulk_str(w, "role");
+        let _ = resp::write_bulk_str(w, "master");
+        let _ = resp::write_bulk_str(w, "modules");
+        resp::write_array_header(w, 0).is_ok()
     }
 }
 
-fn parse_scan_args(args: &[Vec<u8>]) -> Result<(usize, String, usize), String> {
+/// Largest page SCAN returns, however large COUNT is.
+pub const SCAN_COUNT_MAX: usize = 100_000;
+
+/// Parameters CONFIG GET reports. `dir` is added per-server.
+/// None of them is settable at runtime.
+const CONFIG_PARAMS: [(&str, &str); 6] = [
+    ("maxmemory", "0"),
+    ("maxmemory-policy", "noeviction"),
+    ("databases", "1"),
+    ("save", ""),
+    ("appendonly", "no"),
+    ("timeout", "0"),
+];
+
+pub enum ScanCursor {
+    Start,
+    AfterKey(Vec<u8>),
+    LegacyPos(usize),
+}
+
+fn hex_encode(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len() * 2);
+    for byte in b {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push((val(bytes[i])? << 4) | val(bytes[i + 1])?);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn parse_scan_cursor(raw: &[u8]) -> Result<ScanCursor, String> {
+    if raw == b"0" {
+        return Ok(ScanCursor::Start);
+    }
+    if let Some(hex) = raw.strip_prefix(b"k:") {
+        let hex = std::str::from_utf8(hex).map_err(|_| "invalid cursor".to_string())?;
+        return hex_decode(hex)
+            .map(ScanCursor::AfterKey)
+            .ok_or_else(|| "invalid cursor".to_string());
+    }
+    // Plain integer: a positional cursor issued by an older
+    // server. Kept so a walk in progress across an upgrade
+    // finishes instead of erroring.
+    let text = String::from_utf8_lossy(raw);
+    text.parse::<usize>()
+        .map(ScanCursor::LegacyPos)
+        .map_err(|_| format!("invalid cursor {:?}", text))
+}
+
+fn parse_scan_args(args: &[Vec<u8>]) -> Result<(ScanCursor, Vec<u8>, usize), String> {
     if args.is_empty() {
         return Err("wrong number of arguments for \"SCAN\"".to_string());
     }
-    let cur_str = String::from_utf8_lossy(&args[0]);
-    let cursor = cur_str
-        .parse::<usize>()
-        .map_err(|_| format!("invalid cursor {:?}", cur_str))?;
-    let mut pat = "*".to_string();
+    let cursor = parse_scan_cursor(&args[0])?;
+    let mut pat: Vec<u8> = b"*".to_vec();
     let mut cnt = 10usize;
     let mut i = 1usize;
     while i < args.len() {
@@ -587,7 +865,7 @@ fn parse_scan_args(args: &[Vec<u8>]) -> Result<(usize, String, usize), String> {
             if i + 1 >= args.len() {
                 return Err("wrong number of arguments for \"SCAN MATCH\"".to_string());
             }
-            pat = String::from_utf8_lossy(&args[i + 1]).into_owned();
+            pat = args[i + 1].clone();
             i += 2;
         } else if opt.eq_ignore_ascii_case("COUNT") {
             if i + 1 >= args.len() {
@@ -612,10 +890,11 @@ fn parse_scan_args(args: &[Vec<u8>]) -> Result<(usize, String, usize), String> {
 }
 
 fn connect_time_command(name: &str) -> bool {
-    matches!(
-        name,
-        "AUTH" | "HELLO" | "QUIT" | "RESET" | "COMMAND" | "CONFIG"
-    )
+    // CONFIG is deliberately not connect-time: CONFIG GET reports
+    // the data directory path, which an unauthenticated client
+    // must not learn. AUTH, HELLO, QUIT, RESET and COMMAND carry
+    // no server state.
+    matches!(name, "AUTH" | "HELLO" | "QUIT" | "RESET" | "COMMAND")
 }
 
 fn unsupported<W: Write>(w: &mut W, name: &str) -> bool {

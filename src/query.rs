@@ -149,6 +149,9 @@ impl Schema {
                 }
             }
         }
+        if !body.is_empty() {
+            return Err(FazeError::Corrupt("query: trailing bytes in key".into()));
+        }
         Ok(t)
     }
 
@@ -178,7 +181,19 @@ impl Schema {
                 FieldType::String | FieldType::Bytes => {
                     let (n, m) = decode_uvarint(value)
                         .ok_or_else(|| FazeError::Corrupt("query: bad uvarint value".into()))?;
-                    let n_u = n as usize;
+                    // Only the canonical (minimal) uvarint encoding
+                    // the encoder writes is accepted; an overlong
+                    // form is a malformed row, not an alternate
+                    // spelling of the same length.
+                    let mut canon = Vec::new();
+                    encode_uvarint(&mut canon, n);
+                    if canon.len() != m {
+                        return Err(FazeError::Corrupt(
+                            "query: non-canonical uvarint value".into(),
+                        ));
+                    }
+                    let n_u = usize::try_from(n)
+                        .map_err(|_| FazeError::Corrupt("query: value field too large".into()))?;
                     if value.len() - m < n_u {
                         return Err(FazeError::Corrupt("query: truncated value field".into()));
                     }
@@ -193,6 +208,9 @@ impl Schema {
                     value = &value[m + n_u..];
                 }
             }
+        }
+        if !value.is_empty() {
+            return Err(FazeError::Corrupt("query: trailing bytes in value".into()));
         }
         Ok(t)
     }
@@ -319,30 +337,69 @@ impl Plan {
     }
 
     pub fn run(&self, d: &DB) -> Result<Vec<Tuple>> {
-        if self.point && self.resid.is_empty() {
+        Ok(self.run_limit(d, usize::MAX)?.0)
+    }
+
+    /// Like run, but stops after `limit` matching rows instead of
+    /// materializing every match and truncating afterwards. The
+    /// bool reports whether at least one more match existed past
+    /// the limit. Iteration is over the plan's key range with the
+    /// half-open iterator, so a small limit on a huge table reads
+    /// only until the limit is met (plus one row to detect
+    /// truncation), however many rows the table holds.
+    pub fn run_limit(&self, d: &DB, limit: usize) -> Result<(Vec<Tuple>, bool)> {
+        if self.point {
+            // Every key field is equality-pinned, so the plan is
+            // one exact get; residual predicates (on value fields,
+            // or extra predicates on a pinned key field) are
+            // evaluated against that single row instead of forcing
+            // a range scan. A malformed row at the exact key is an
+            // error, not a miss: the caller asked for that row.
             match d.get(&self.start) {
                 Ok(v) => {
                     let t = self.schema.decode(&self.start, &v)?;
-                    return Ok(vec![t]);
+                    if !self.resid.iter().all(|pr| eval_pred(&t, pr)) {
+                        return Ok((Vec::new(), false));
+                    }
+                    if limit == 0 {
+                        return Ok((Vec::new(), true));
+                    }
+                    return Ok((vec![t], false));
                 }
-                Err(FazeError::NotFound) => return Ok(Vec::new()),
+                Err(FazeError::NotFound) => return Ok((Vec::new(), false)),
                 Err(e) => return Err(e),
             }
         }
-        let ents = d.scan(Some(&self.start), self.end_excl.as_deref())?;
-        let mut out = Vec::with_capacity(ents.len());
-        for e in ents {
-            if let Some(ref end) = self.end_excl {
-                if e.key.as_slice() >= end.as_slice() {
+        let mut it = d.new_iterator(Some(&self.start), self.end_excl.as_deref());
+        let mut out = Vec::with_capacity(limit.min(1024));
+        let mut truncated = false;
+        while it.next() {
+            let e = match it.entry() {
+                Some(e) => e,
+                None => break,
+            };
+            // A row under the table prefix that does not decode
+            // against the schema (a raw put, a row from another
+            // schema version) is skipped, not fatal to the whole
+            // query; engine-level corruption still surfaces via
+            // the iterator error below. Skipped rows do not count
+            // against the limit.
+            let t = match self.schema.decode(e.key, e.value) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if self.resid.iter().all(|pr| eval_pred(&t, pr)) {
+                if out.len() >= limit {
+                    truncated = true;
                     break;
                 }
-            }
-            let t = self.schema.decode(&e.key, &e.value)?;
-            if self.resid.iter().all(|pr| eval_pred(&t, pr)) {
                 out.push(t);
             }
         }
-        Ok(out)
+        if let Some(e) = it.take_err() {
+            return Err(e);
+        }
+        Ok((out, truncated))
     }
 }
 
@@ -379,9 +436,24 @@ pub fn compile(s: Schema, preds: &[Predicate]) -> Result<Plan> {
     let mut point = false;
     for f in s.key_fields() {
         let ps = by_name.get(&f.name).map(|v| v.as_slice()).unwrap_or(&[]);
-        if let Some(eq_p) = ps.iter().find(|p| p.op == Op::Eq).filter(|_| !bounded) {
+        if let Some((eq_idx, eq_p)) = ps
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.op == Op::Eq)
+            .filter(|_| !bounded)
+        {
             append_field(&mut prefix, f, &eq_p.value)?;
             descr.push_str(&format!(" {}={}", f.name, eq_p.value));
+            // The equality pins this field in the seek prefix, but
+            // any other predicate on the same field (a range check,
+            // a ne, a duplicate eq) still has to hold: keep it as
+            // a residual instead of dropping it.
+            resid.extend(
+                ps.iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != eq_idx)
+                    .map(|(_, p)| p.clone()),
+            );
             continue;
         }
         if !bounded {

@@ -249,6 +249,23 @@ impl WAL {
         if rec.entries.is_empty() {
             return Ok(());
         }
+        // Reject anything that would truncate a u32 length field
+        // or exceed the replay payload cap, before writing a byte.
+        // The DB write path validates earlier; this guards direct
+        // callers of this module. Stored values here are already
+        // inline bytes or 16 byte value-log pointers.
+        let encrypted = self.shared.enc.is_some();
+        let mut payload = 0usize;
+        for e in rec.entries {
+            payload += crate::core::validate_entry_lengths(
+                e.key.len(),
+                e.value.len(),
+                e.kind,
+                false,
+                encrypted,
+            )?;
+        }
+        crate::core::validate_record_lengths(rec.entries.len(), payload, encrypted)?;
         let plen = wal_payload_len(rec.entries);
         let streamed = self.shared.enc.is_none() && plen >= WAL_STREAM_THRESHOLD;
 
@@ -650,7 +667,7 @@ where
     let mut fc: Option<FileCipher> = None;
     let mut off: i64 = 0;
     let mut good_size: i64 = 0;
-    let file_size = f.metadata().map(|m| m.len() as i64).unwrap_or(0);
+    let mut file_size = f.metadata().map(|m| m.len() as i64).unwrap_or(0);
     if file_size >= 16 {
         use std::os::unix::fs::FileExt;
         let mut prefix = [0u8; 16];
@@ -688,6 +705,17 @@ where
         let length = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
         if length == 0 || length > (1 << 30) {
             return Ok(good_size);
+        }
+        // A corrupt length header must not size the allocation: the
+        // record has to fit in the bytes the file actually holds, or
+        // it is a torn/corrupt tail by the replay policy. Re-stat
+        // once before giving up in case the file grew after the
+        // initial metadata read.
+        if (length as i64) > file_size - off - HEADER_SIZE as i64 {
+            file_size = r.get_ref().metadata().map(|m| m.len() as i64).unwrap_or(file_size);
+            if (length as i64) > file_size - off - HEADER_SIZE as i64 {
+                return Ok(good_size);
+            }
         }
         buf.resize(length, 0);
         match r.read_exact(&mut buf) {

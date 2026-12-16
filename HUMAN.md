@@ -98,9 +98,11 @@ honesty.
   data taken mid-traffic: other apps keep writing while you read the
   world as it was.
 - **Backups are a directory.** `faze backup` writes a consistent copy
-  of the store into a directory; `faze restore` opens it as a new
-  database. Backups carry the encryption state of whatever they came
-  from.
+  of the store into a directory, staged beside the destination and
+  swapped in only when complete, so a failed backup never damages the
+  previous one; `faze restore` opens it as a new database and refuses
+  to overwrite a directory that already holds something. Backups
+  carry the encryption state of whatever they came from.
 - **One landlord per address.** Only one process can hold a data
   directory at a time, so two copies of your app can't fight over the
   same files.

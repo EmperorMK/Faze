@@ -6,6 +6,128 @@ pub const KIND_PUT: u8 = 1;
 pub const KIND_TOMB: u8 = 2;
 pub const KIND_VPUT: u8 = 3;
 
+/// Largest WAL record payload replay will accept. The on-disk length
+/// field is u32, but replay treats anything past this as a torn or
+/// corrupt tail, so writes must stay within it or they would be
+/// acknowledged and then silently dropped on recovery. For an
+/// encrypted WAL the sealed payload (plaintext plus nonce and tag)
+/// is what replay measures.
+pub(crate) const MAX_WAL_RECORD_PAYLOAD: usize = 1 << 30;
+
+/// Nonce plus tag bytes added to every sealed unit. Must match
+/// encrypt::NONCE_LEN + encrypt::TAG_LEN.
+pub(crate) const SEALED_OVERHEAD: usize = 28;
+
+/// Per-entry WAL payload bytes besides key and stored value:
+/// kind (1) + key length (4) + value length (4) + write time (8).
+pub(crate) const WAL_ENTRY_OVERHEAD: usize = 17;
+
+/// Validate one entry's lengths against every u32 length field it
+/// will pass through (WAL key/value lengths, memtable node lengths
+/// and slab offsets, the vlog frame length and pointer length for a
+/// separated value, the SST block length). Returns the entry's WAL
+/// payload contribution. `stored_value_len` is what the WAL,
+/// memtable, and SST actually carry: the value itself, or 16 for a
+/// value-log pointer when `separated` is set. Lengths are taken as
+/// numbers, not slices, so boundary checks need no giant allocation.
+pub(crate) fn validate_entry_lengths(
+    key_len: usize,
+    value_len: usize,
+    kind: u8,
+    separated: bool,
+    encrypted: bool,
+) -> Result<usize> {
+    let stored_value_len = if separated { 16 } else { value_len };
+    match kind {
+        KIND_PUT => {}
+        KIND_TOMB => {
+            if value_len != 0 {
+                return Err(FazeError::Other(
+                    "faze: tombstone entry must carry an empty value".into(),
+                ));
+            }
+        }
+        KIND_VPUT => {
+            if value_len != 16 {
+                return Err(FazeError::Other(
+                    "faze: value-log entry must carry a 16 byte pointer".into(),
+                ));
+            }
+        }
+        other => {
+            return Err(FazeError::Other(format!(
+                "faze: unknown entry kind {}",
+                other
+            )));
+        }
+    }
+    if key_len > u32::MAX as usize {
+        return Err(FazeError::Other(format!(
+            "faze: key of {} bytes exceeds the {} byte limit",
+            key_len,
+            u32::MAX
+        )));
+    }
+    if separated {
+        // The pointer length field and the vlog frame length field
+        // are both u32; an encrypted frame also carries the seal
+        // overhead inside its length.
+        let limit = u32::MAX as usize - if encrypted { SEALED_OVERHEAD } else { 0 };
+        if value_len > limit {
+            return Err(FazeError::Other(format!(
+                "faze: value of {} bytes exceeds the {} byte limit for value-log storage",
+                value_len, limit
+            )));
+        }
+    } else if value_len > u32::MAX as usize {
+        return Err(FazeError::Other(format!(
+            "faze: value of {} bytes exceeds the {} byte limit",
+            value_len,
+            u32::MAX
+        )));
+    }
+    // The memtable stores key and stored value in one slab addressed
+    // by u32 offsets, so their sum must fit too.
+    if key_len + stored_value_len > u32::MAX as usize {
+        return Err(FazeError::Other(format!(
+            "faze: key and value of {} + {} bytes exceed the {} byte combined limit",
+            key_len,
+            stored_value_len,
+            u32::MAX
+        )));
+    }
+    Ok(WAL_ENTRY_OVERHEAD + key_len + stored_value_len)
+}
+
+/// Validate a whole WAL record: entry count (the count shares its
+/// u32 with the v4 flag bit) and total payload against the replay
+/// cap. `entries_payload` is the sum of validate_entry_lengths
+/// contributions.
+pub(crate) fn validate_record_lengths(
+    entry_count: usize,
+    entries_payload: usize,
+    encrypted: bool,
+) -> Result<()> {
+    if entry_count >= (1usize << 31) {
+        return Err(FazeError::Other(format!(
+            "faze: batch of {} entries exceeds the {} entry limit",
+            entry_count,
+            (1usize << 31) - 1
+        )));
+    }
+    let payload = 12usize
+        .checked_add(entries_payload)
+        .ok_or_else(|| FazeError::Other("faze: write batch is too large".into()))?;
+    let sealed = payload + if encrypted { SEALED_OVERHEAD } else { 0 };
+    if sealed > MAX_WAL_RECORD_PAYLOAD {
+        return Err(FazeError::Other(format!(
+            "faze: write of {} payload bytes exceeds the {} byte WAL record limit; split the batch or use smaller keys and values",
+            payload, MAX_WAL_RECORD_PAYLOAD
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct VLogPtr {
     pub fid: u32,

@@ -96,21 +96,21 @@ verify: all files pass
 
 - **Transactions & Snapshots** (`src/txn.rs`, `src/snapshot.rs`)
   - Snapshot-isolated reads pinned at `visible_seq`.
-  - `Txn` buffers writes and validates read/write sets on `commit()`, returning `FazeError::Conflict` on write-write or read-write conflicts. Iterator reads are not tracked and scans have no phantom protection.
+  - `Txn` buffers writes and validates read/write sets on `commit()`, returning `FazeError::Conflict` on write-write or read-write conflicts. Iterator reads are tracked, scans and iterators predicate-read their range (phantoms conflict), and read-only commits validate their reads.
   - `Snapshot` exposes point-in-time `get` and `scan`.
 
 - **Native Streams** (`src/streams.rs`)
   - Append-only turn records paired with a mutable head record and automatic background retention (`stream_turns` and `stream_max_age`).
 
 - **Retention & Range Deletes** (`src/retention.rs`)
-  - Prefix-scoped `RetentionRule` policies (`max_age`, `keep_newest`, optional `group_fn`) enforced by a background sweeper and during compaction.
+  - Prefix-scoped `RetentionRule` policies (`max_age`, `keep_newest` by write age, optional `group_fn`) enforced by a background sweeper and during compaction.
   - Chunked `delete_range` for bounded-memory range tombstoning.
 
 - **Typed Query Layer** (`src/query.rs`)
   - Big-endian prefix-encoded schemas (`Uint64`, `Int64`, `String`, `Bytes`) compiled into exact point `get`s, bounded prefix seeks, or full scans with residual filters.
 
 - **Encryption at Rest** (`src/encrypt.rs`)
-  - AES-256-GCM envelope encryption (`FZENCRT\x01`) across WAL, SSTs, MANIFEST, and vlog files with per-file wrapped DEKs and scoped AAD.
+  - AES-256-GCM envelope encryption (`FZENCRT\x02`, legacy `\x01` still readable) across WAL, SSTs, MANIFEST, and vlog files with per-file wrapped DEKs and scoped AAD.
 
 - **Single-Process Lock**
   - Exclusive `fcntl` `F_WRLCK` on `LOCK` in the data directory (`FazeError::Locked`).
@@ -162,6 +162,7 @@ fn main() -> faze::Result<()> {
     assert_eq!(entries.len(), 1);
     assert_eq!(keys, vec![b"hello".to_vec()]);
 
+    db.put(b"empty", b"")?; // empty is a real value, distinct from a tombstone
     db.delete(b"hello")?;
     db.flush()?; // checkpoint memtables to SSTs and truncate WAL
     db.close()
@@ -176,12 +177,12 @@ fn main() -> faze::Result<()> {
 | `db.new_key_iterator(start, end)` | Keys-only streaming iterator over `[start, end)` |
 | `db.delete_range(start, end)` | Deletes keys in `[start, end)` in batches of `max_batch_entries` |
 | `db.compact_full()` | Synchronously compacts every level down to the bottom |
-| `db.recover()` | Drains writes, replays valid WAL prefix, and truncates corrupt tail in-process |
-| `db.stats()` | Returns `Stats` (levels, WAL/memtable bytes, `visible_seq`, tombstones, vlog) |
-| `db.backup(dst_dir)` | Creates a consistent file-level backup preserving encryption state |
-| `DB::restore(backup_dir, db_dir, opts)` | Restores a backup directory and opens it |
+| `db.recover()` | Drains writes, replays valid WAL prefix, and truncates corrupt tail in-process; on failure the prior state is kept and the WAL restored (or the DB marked closed if it cannot be) |
+| `db.stats()` | Returns `Stats` (levels, WAL/memtable bytes, `visible_seq`, tombstones, vlog, flush/compaction failure counts and last errors) |
+| `db.backup(dst_dir)` | Creates a consistent file-level backup preserving encryption state, staged and renamed into place; destination must be absent, empty, or a previous backup |
+| `DB::restore(backup_dir, db_dir, opts)` | Validates and restores a backup directory into an absent or empty destination and opens it |
 | `faze::verify(dir, enc_cfg)` | Offline integrity check of `MANIFEST`, SSTs (with orphans), WAL, and vlog |
-| `faze::repair(dir, enc_cfg)` | Clamps `MANIFEST.vlog_live` to validated vlog file extents |
+| `faze::repair(dir, enc_cfg)` | Clamps `MANIFEST.vlog_live` to the plaintext value bytes validated vlog frames hold; errors without touching the manifest unless a file is definitively gone |
 
 <br>
 
@@ -205,7 +206,7 @@ snap.release(); // also released automatically on Drop
 
 ### Native Streams
 
-Streams store sequential turns alongside a mutable head record under the reserved key tag `0xff 0xff 'T'`. Stream names containing those bytes are rejected, and a `faze.streams` marker file ensures reopens continue automatic sweeping.
+Streams store sequential turns alongside a mutable head record under the reserved key tag `0xff 0xff 'T'`. Stream names containing those bytes are rejected. Only keys of the exact record shape (name, tag, 8-byte sequence) are treated as stream records, and a `faze.streams` marker file, synced before the first stream write, ensures reopens continue automatic sweeping.
 
 ```rust
 db.set_head(b"session:1", br#"{"step":1}"#)?;
@@ -271,6 +272,13 @@ let plan = compile(schema, &[
 let matches = plan.run(&db)?;
 ```
 
+A plan with every key field equality-pinned is a single exact `get`,
+with any residual predicates checked against that row. Decoding is
+strict (trailing key/value bytes and overlong uvarint lengths are
+malformed): scan plans skip malformed rows under the table prefix
+instead of failing the whole query, while a malformed row at a point
+plan's exact key returns `FazeError::Corrupt`.
+
 <br>
 
 ### Error Taxonomy
@@ -303,7 +311,7 @@ let matches = plan.run(&db)?;
 | `block_size` | `4 KiB` | SST data block target size |
 | `l0_trigger` | `4` | L0 file count triggering compaction |
 | `level_ratio` | `4` | File-count trigger for deeper levels |
-| `max_level` | `5` | Total LSM levels (`L0`–`L4`) |
+| `max_level` | `5` | Total LSM levels (`L0`–`L4`); reopening with a smaller value keeps the manifest's deeper levels live |
 | `sst_max_size` | `16 MiB` | Max SST file size during compaction |
 | `block_cache_bytes` | `2 MiB` | Shared sharded SST block cache |
 | `reader_cache_bytes` | `4 MiB` | Per-reader fallback cache when shared cache is disabled |
@@ -347,7 +355,7 @@ faze --dir DIR [FLAGS] COMMAND [ARGS]
 
 ### Flags
 
-Single-dash (`-flag`) and double-dash (`--flag`) forms are both accepted.
+Single-dash (`-flag`) and double-dash (`--flag`) forms are both accepted. Flags may appear before the command or after its arguments (`faze --dir DIR verify -json` works); `--` stops flag parsing. Extra arguments and invalid boolean flag values (`--nosync=garbage`) are usage errors (exit `2`), never silently ignored. Keys, values, and paths may be non-UTF8 bytes.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -367,15 +375,15 @@ Single-dash (`-flag`) and double-dash (`--flag`) forms are both accepted.
 | `delete KEY` | Delete a key |
 | `scan START END` | Scan keys in `[START, END]` |
 | `stats` | Print engine level, WAL, memtable, and tombstone stats |
-| `verify` | Offline check of `MANIFEST`, SSTs (including orphans), WAL, and vlog (exits `1` on failure in human mode; in `--json` mode check the `"ok"` field) |
-| `audit` | Cross-check `MANIFEST.vlog_live` and live pointers against vlog files on disk |
+| `verify` | Offline check of `MANIFEST`, SSTs (including orphans), WAL, and vlog (exits `1` on failure in both human and `--json` modes) |
+| `audit` | Cross-check `MANIFEST.vlog_live` and live pointers against vlog files on disk (exits `1` on any mismatch, dead pointer, or missing file) |
 | `repair` | Clamp `MANIFEST.vlog_live` to validated vlog file sizes |
 | `compact --full` | Compact all levels down to the bottom level |
 | `backup DSTDIR` | Write a consistent backup to `DSTDIR` |
 | `restore BACKUPDIR NEWDIR` | Restore a backup into `NEWDIR` and spot-check keys |
-| `dump [PREFIX] [LIMIT]` | Inspect raw SST entries across levels (default limit `200`) |
+| `dump [PREFIX] [LIMIT]` | Inspect raw SST entries across levels (default limit `200`; exits `1` if a file cannot be read) |
 | `bench N` | Run quick write, random read, and scan benchmark for `N` keys |
-| `demo` | Populate sample keys and run a scan + transaction demo |
+| `demo` | Populate sample keys and run a scan + transaction demo (refuses, exit `1`, if any `user:*` demo key already exists) |
 
 ---
 
@@ -397,11 +405,11 @@ faze-server --dir DIR \
 
 | Category | Commands |
 |---|---|
-| **Connection & Server** | `PING [msg]`, `ECHO msg`, `QUIT`, `RESET`, `SELECT 0`, `HELLO [2]`, `AUTH [user] pass` |
-| **Introspection & Config** | `CLIENT` (`ID`, `SETNAME`, `GETNAME`, `INFO`, `SETINFO`, `NO-EVICT`, `NO-TOUCH`, `UNPAUSE`, `LIST`), `CONFIG` (`GET`, `SET`, `RESETSTAT`, `REWRITE`), `COMMAND` (`COUNT`, `DOCS`), `INFO`, `DBSIZE`, `STATS` |
+| **Connection & Server** | `PING [msg]`, `ECHO msg`, `QUIT`, `RESET` (drops auth and client name), `SELECT 0`, `HELLO [2] [AUTH user pass] [SETNAME name]`, `AUTH [default] pass` |
+| **Introspection & Config** | `CLIENT` (`ID`, `SETNAME`, `GETNAME`, `INFO`, `SETINFO`, `NO-EVICT`, `NO-TOUCH`, `UNPAUSE`, `LIST`), `CONFIG GET` (requires auth when a password is set; `SET`/`RESETSTAT`/`REWRITE` return an honest `ERR`, parameters are fixed at startup), `COMMAND` (`COUNT`, `DOCS`), `INFO`, `DBSIZE`, `STATS` |
 | **Keys & Strings** | `GET`, `SET key value` (no `EX`/`PX`/`NX`/`XX`/`GET`), `SETNX`, `MSET`, `MGET`, `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `STRLEN`, `KEYS pattern`, `SCAN cursor [MATCH pattern] [COUNT n]` |
 
-Unsupported Redis command classes (TTL/expiry, counters, pub/sub, `MULTI`/`EXEC`, `FLUSHDB`/`FLUSHALL`, hashes, lists, sets, sorted sets) return explicit `ERR` responses.
+Unsupported Redis command classes (TTL/expiry, counters, pub/sub, `MULTI`/`EXEC`, `FLUSHDB`/`FLUSHALL`, hashes, lists, sets, sorted sets) return explicit `ERR` responses. `SETNX`, `MSET`, and `DEL` are atomic (one transaction each). `SCAN` returns an opaque key-based cursor (`k:...`) that seeks instead of re-walking the keyspace; pass it back verbatim until it returns `0`. `COUNT` bounds both the page and the keys examined to fill it, capped at 100000.
 
 ---
 
@@ -420,17 +428,17 @@ faze-mcp --dir DIR [--nosync] [--profile PRESET] [--keyfile FILE] [--keyenv FAZE
 | `put` | Store a value under a key (byte args accept string or `{"b64": "..."}`) |
 | `get` | Fetch a key (`{"v": "..."}` for UTF-8, `{"v_b64": "..."}` for binary) |
 | `delete` | Delete a key |
-| `scan` | Scan a range, inclusive on both ends (`start`, `end`, `limit` truncates the result, default `1000`) |
+| `scan` | Scan a range, inclusive on both ends; iteration stops at `limit` (default `1000`, maximum `100000`) and reports `truncated` |
 | `stats` | Return per-level file/byte counts, `wal_bytes`, `memtable_bytes`, `visible_seq` |
 | `verify` | Run offline integrity verification across all store files |
-| `insert` | Insert typed rows using a schema (`uint64`, `int64`, `string`, `bytes`) |
-| `query` | Execute compiled-plan predicates (`eq`, `ne`, `gt`, `ge`, `lt`, `le`) |
+| `insert` | Insert typed rows using a schema (`uint64`, `int64`, `string`, `bytes`); 1 to 10000 rows, all-or-nothing |
+| `query` | Execute compiled-plan predicates (`eq`, `ne`, `gt`, `ge`, `lt`, `le`); `limit` as `scan` |
 
 ---
 
 ## C ABI (`cdylib`)
 
-[`cdylib/`](cdylib/README.md) builds a shared library (`libfaze_cdylib.so` / `.dylib` / `.dll`) for Go (`cgo`), Python (`ctypes`), and other C FFI callers. Panics are caught at the boundary; callers must pass valid, non-null pointers:
+[`cdylib/`](cdylib/README.md) builds a shared library (`libfaze_cdylib.so` / `.dylib` / `.dll`) for Go (`cgo`), Python (`ctypes`), and other C FFI callers. Panics are caught at the boundary and null arguments return an error code instead of crashing; see [`cdylib/README.md`](cdylib/README.md) for the error-code table:
 
 | Function | Purpose |
 |---|---|

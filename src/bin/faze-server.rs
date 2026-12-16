@@ -51,6 +51,18 @@ struct CliFlags {
     password: String,
 }
 
+fn parse_bool_flag(name: &str, eq_val: Option<String>) -> bool {
+    match eq_val.as_deref() {
+        None => true,
+        Some("true" | "1" | "t" | "T" | "TRUE" | "True") => true,
+        Some("false" | "0" | "f" | "F" | "FALSE" | "False") => false,
+        Some(v) => {
+            eprintln!("faze-server: invalid boolean value {:?} for -{}", v, name);
+            process::exit(2);
+        }
+    }
+}
+
 fn parse_flags() -> CliFlags {
     let mut cfg = CliFlags {
         dir: "faze-data".to_string(),
@@ -62,15 +74,26 @@ fn parse_flags() -> CliFlags {
         keyenv_explicit: false,
         password: String::new(),
     };
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // args_os, not args: a non-UTF8 argument is a usage error,
+    // not a panic inside std. Extra positional arguments are
+    // rejected instead of ignored.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut i = 0;
     while i < raw.len() {
-        let a = &raw[i];
+        let Some(a) = raw[i].to_str() else {
+            eprintln!("faze-server: argument is not valid UTF-8");
+            process::exit(2);
+        };
         if a == "--" {
+            if i + 1 < raw.len() {
+                eprintln!("faze-server: unexpected argument {:?}", raw[i + 1]);
+                process::exit(2);
+            }
             break;
         }
         if !a.starts_with('-') || a == "-" {
-            break;
+            eprintln!("faze-server: unexpected argument {:?}", a);
+            process::exit(2);
         }
         let trimmed = a.trim_start_matches('-');
         let (name, eq_val) = match trimmed.split_once('=') {
@@ -79,12 +102,7 @@ fn parse_flags() -> CliFlags {
         };
         match name {
             "h" | "help" => usage(),
-            "nosync" => {
-                cfg.nosync = match eq_val {
-                    Some(v) => v == "true" || v == "1" || v == "t" || v == "T",
-                    None => true,
-                };
-            }
+            "nosync" => cfg.nosync = parse_bool_flag(name, eq_val),
             "dir" | "addr" | "profile" | "keyfile" | "keyenv" | "password" => {
                 let val = if let Some(v) = eq_val {
                     v
@@ -94,7 +112,13 @@ fn parse_flags() -> CliFlags {
                         eprintln!("flag needs an argument: -{}", name);
                         usage();
                     }
-                    raw[i].clone()
+                    match raw[i].to_str() {
+                        Some(v) => v.to_string(),
+                        None => {
+                            eprintln!("faze-server: flag -{} value is not valid UTF-8", name);
+                            process::exit(2);
+                        }
+                    }
                 };
                 match name {
                     "dir" => cfg.dir = val,

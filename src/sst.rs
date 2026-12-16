@@ -191,6 +191,32 @@ impl Writer {
             + uvarint_len(e.value.len() as u64)
             + e.value.len();
 
+        // Block lengths and index sizes are u32. Reject a single
+        // entry that cannot fit in one block instead of truncating
+        // its length field; the DB write path rejects these far
+        // earlier, this guards direct callers of this module.
+        let block_limit = u32::MAX as usize
+            - 8
+            - if self.fc.is_some() {
+                crate::core::SEALED_OVERHEAD
+            } else {
+                0
+            };
+        if enc_len > block_limit {
+            self.err = Some(FazeError::Other(format!(
+                "sst: entry of {} encoded bytes exceeds the {} byte block limit",
+                enc_len, block_limit
+            )));
+            return;
+        }
+        if !self.buf.is_empty() && self.buf.len() + enc_len > block_limit {
+            let last_k = self.prev_key.clone();
+            self.flush_block(&last_k);
+            if self.err.is_some() {
+                return;
+            }
+        }
+
         if enc_len >= SST_STREAM_THRESHOLD && self.fc.is_none() {
             if !self.buf.is_empty() {
                 let last_k = self.prev_key.clone();
@@ -275,6 +301,21 @@ impl Writer {
     }
 
     fn flush_block(&mut self, last_key: &[u8]) {
+        let block_limit = u32::MAX as usize
+            - 8
+            - if self.fc.is_some() {
+                crate::core::SEALED_OVERHEAD
+            } else {
+                0
+            };
+        if self.buf.len() > block_limit {
+            self.err = Some(FazeError::Other(format!(
+                "sst: block of {} bytes exceeds the {} byte limit",
+                self.buf.len(),
+                block_limit
+            )));
+            return;
+        }
         self.out_buf.clear();
         if let Some(ref fc) = self.fc {
             let mut sealed = Vec::new();
@@ -340,6 +381,14 @@ impl Writer {
         } else {
             idx
         };
+        if idx_payload.len() > u32::MAX as usize {
+            self.f.take();
+            return Err(FazeError::Other(format!(
+                "sst: index of {} bytes exceeds the {} byte limit",
+                idx_payload.len(),
+                u32::MAX
+            )));
+        }
         let mut idx_out = Vec::with_capacity(idx_payload.len() + 8);
         idx_out.extend_from_slice(&crc32c(&idx_payload).to_le_bytes());
         idx_out.extend_from_slice(&(idx_payload.len() as u32).to_le_bytes());
@@ -365,6 +414,14 @@ impl Writer {
             bout.extend_from_slice(&crc32c(&bloom).to_le_bytes());
             bout.extend_from_slice(&(bloom.len() as u32).to_le_bytes());
             bout.extend_from_slice(&bloom);
+            if bloom.len() > u32::MAX as usize {
+                self.f.take();
+                return Err(FazeError::Other(format!(
+                    "sst: bloom filter of {} bytes exceeds the {} byte limit",
+                    bloom.len(),
+                    u32::MAX
+                )));
+            }
             bloom_offset = self.offset as u64;
             bloom_len = bloom.len() as u64;
             let f = self.f.as_mut().expect("writer file closed");
@@ -618,6 +675,7 @@ pub fn unclosed_readers() -> usize {
 
 pub struct Reader {
     f: File,
+    file_len: u64,
     index_payload: Vec<u8>,
     index: Vec<IndexEntry>,
     count: u64,
@@ -738,7 +796,8 @@ impl Reader {
             }
         }
 
-        let index_payload = read_checksummed(&f, index_offset as i64, fc.as_ref(), encrypt::BLOCK_INDEX)
+        let index_payload =
+            read_checksummed(&f, index_offset as i64, size as u64, fc.as_ref(), encrypt::BLOCK_INDEX)
             .map_err(|e| match e {
                 FazeError::Corrupt(m) => {
                     FazeError::Corrupt(format!("sst: {} index: {}", path.display(), m))
@@ -796,6 +855,7 @@ impl Reader {
 
         Ok(Self {
             f,
+            file_len: size as u64,
             index_payload,
             index: metas,
             count,
@@ -890,7 +950,9 @@ impl Reader {
     pub fn may_contain(&self, key: &[u8]) -> bool {
         let Some(bloom) = self
             .bloom
-            .get_or_init(|| read_checksummed(&self.f, self.bloom_off, self.fc.as_ref(), encrypt::BLOCK_BLOOM).ok())
+            .get_or_init(|| {
+                read_checksummed(&self.f, self.bloom_off, self.file_len, self.fc.as_ref(), encrypt::BLOCK_BLOOM).ok()
+            })
             .as_deref()
         else {
             return true;
@@ -928,7 +990,13 @@ impl Reader {
             if let Some(b) = shared.get(self.fid, off) {
                 return Ok(b);
             }
-            let b = Bytes::from(read_checksummed(&self.f, off, self.fc.as_ref(), encrypt::BLOCK_DATA)?);
+            let b = Bytes::from(read_checksummed(
+                &self.f,
+                off,
+                self.file_len,
+                self.fc.as_ref(),
+                encrypt::BLOCK_DATA,
+            )?);
             shared.put(self.fid, off, b.clone());
             return Ok(b);
         }
@@ -937,7 +1005,13 @@ impl Reader {
                 return Ok(b);
             }
         }
-        let b = Bytes::from(read_checksummed(&self.f, off, self.fc.as_ref(), encrypt::BLOCK_DATA)?);
+        let b = Bytes::from(read_checksummed(
+            &self.f,
+            off,
+            self.file_len,
+            self.fc.as_ref(),
+            encrypt::BLOCK_DATA,
+        )?);
         if let Some(ref cache) = self.cache {
             cache.lock().put(off, b.clone());
         }
@@ -961,7 +1035,7 @@ impl Reader {
         let has_time = self.ver >= 4;
         while i < self.index.len() {
             let b = self.block(i)?;
-            if let Some((kind, seq, wt, vs, ve)) = decode_get(&b, key, at, has_time) {
+            if let Some((kind, seq, wt, vs, ve)) = decode_get_checked(&b, key, at, has_time)? {
                 return Ok(Some((kind, seq, wt, b.slice(vs..ve))));
             }
             if self.index_key(i) != key {
@@ -977,7 +1051,7 @@ impl Reader {
         let has_time = self.ver >= 4;
         while i < self.index.len() {
             let b = self.block(i)?;
-            if let Some((kind, _, _, _, _)) = decode_get(&b, key, at, has_time) {
+            if let Some((kind, _, _, _, _)) = decode_get_checked(&b, key, at, has_time)? {
                 return Ok(Some(kind));
             }
             if self.index_key(i) != key {
@@ -1023,11 +1097,37 @@ impl Reader {
     }
 }
 
-fn read_checksummed(f: &File, off: i64, fc: Option<&FileCipher>, kind: u8) -> Result<Vec<u8>> {
+/// Read a block header and validate its claimed length against the
+/// bytes the file actually holds, so a corrupt length cannot size an
+/// allocation (up to 4 GiB from a u32 header) ahead of the read.
+fn checked_block_len(f: &File, off: i64, file_len: u64) -> Result<(u32, usize)> {
+    if off < 0 {
+        return Err(FazeError::Corrupt(format!("sst: negative block offset {}", off)));
+    }
     let mut hdr = [0u8; 8];
     f.read_exact_at(&mut hdr, off as u64)?;
     let want_crc = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
     let length = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let payload_start = (off as u64).saturating_add(8);
+    if (length as u64) > file_len.saturating_sub(payload_start) {
+        return Err(FazeError::Corrupt(format!(
+            "sst: block at {} claims {} bytes, file holds {}",
+            off,
+            length,
+            file_len.saturating_sub(payload_start)
+        )));
+    }
+    Ok((want_crc, length))
+}
+
+fn read_checksummed(
+    f: &File,
+    off: i64,
+    file_len: u64,
+    fc: Option<&FileCipher>,
+    kind: u8,
+) -> Result<Vec<u8>> {
+    let (want_crc, length) = checked_block_len(f, off, file_len)?;
     let mut payload = vec![0u8; length];
     f.read_exact_at(&mut payload, off as u64 + 8)?;
     if crc32c(&payload) != want_crc {
@@ -1042,14 +1142,12 @@ fn read_checksummed(f: &File, off: i64, fc: Option<&FileCipher>, kind: u8) -> Re
 fn read_checksummed_into(
     f: &File,
     off: i64,
+    file_len: u64,
     fc: Option<&FileCipher>,
     kind: u8,
     dst: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut hdr = [0u8; 8];
-    f.read_exact_at(&mut hdr, off as u64)?;
-    let want_crc = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-    let length = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let (want_crc, length) = checked_block_len(f, off, file_len)?;
     dst.resize(length, 0);
     f.read_exact_at(dst, off as u64 + 8)?;
     if crc32c(dst) != want_crc {
@@ -1062,27 +1160,36 @@ fn read_checksummed_into(
     Ok(())
 }
 
-/// Decodes winning `(kind, seq, write_time, val_start, val_end)` in block `b`.
+/// Decodes winning `(kind, seq, write_time, val_start, val_end)` in
+/// block `b`. A block that does not decode is corruption, not a miss:
+/// returning `Ok(None)` here would let a point get fall through to an
+/// older level and serve stale data while a scan of the same block
+/// errors. `Ok(None)` means only that no version of `key` at or below
+/// `at` is present in the part of the block that precedes any greater
+/// key.
 #[inline]
-pub fn decode_get(
+pub fn decode_get_checked(
     b: &[u8],
     key: &[u8],
     at: u64,
     has_time: bool,
-) -> Option<(u8, u64, i64, usize, usize)> {
+) -> Result<Option<(u8, u64, i64, usize, usize)>> {
+    fn bad() -> FazeError {
+        FazeError::Corrupt("sst: bad block decode".into())
+    }
     let mut best: Option<(u8, u64, i64, usize, usize)> = None;
     let mut pos = 0usize;
     while pos < b.len() {
-        let (kl, n) = decode_uvarint(&b[pos..])?;
+        let (kl, n) = decode_uvarint(&b[pos..]).ok_or_else(bad)?;
         let key_start = pos + n;
         let kl_u = kl as usize;
         if kl_u > b.len() - key_start {
-            return None;
+            return Err(bad());
         }
         let kslice = &b[key_start..key_start + kl_u];
         match kslice.cmp(key) {
             Ordering::Less => {
-                pos = skip_entry(b, key_start + kl_u, has_time)?;
+                pos = skip_entry(b, key_start + kl_u, has_time).ok_or_else(bad)?;
                 continue;
             }
             Ordering::Greater => break,
@@ -1090,25 +1197,25 @@ pub fn decode_get(
         }
         let mut p = key_start + kl_u;
         if p >= b.len() {
-            return None;
+            return Err(bad());
         }
         let kind = b[p];
         p += 1;
-        let (seq, sn) = decode_uvarint(&b[p..])?;
+        let (seq, sn) = decode_uvarint(&b[p..]).ok_or_else(bad)?;
         p += sn;
         let mut wt = 0i64;
         if has_time {
             if p + 8 > b.len() {
-                return None;
+                return Err(bad());
             }
             wt = u64::from_le_bytes(b[p..p + 8].try_into().unwrap()) as i64;
             p += 8;
         }
-        let (vl, vn) = decode_uvarint(&b[p..])?;
+        let (vl, vn) = decode_uvarint(&b[p..]).ok_or_else(bad)?;
         p += vn;
         let vl_u = vl as usize;
         if vl_u > b.len() - p {
-            return None;
+            return Err(bad());
         }
         let val_start = p;
         let val_end = p + vl_u;
@@ -1117,7 +1224,19 @@ pub fn decode_get(
             best = Some((kind, seq, wt, val_start, val_end));
         }
     }
-    best
+    Ok(best)
+}
+
+/// Lossy wrapper kept for API compatibility: an undecodable block
+/// reads as a miss here. Engine reads use `decode_get_checked`.
+#[inline]
+pub fn decode_get(
+    b: &[u8],
+    key: &[u8],
+    at: u64,
+    has_time: bool,
+) -> Option<(u8, u64, i64, usize, usize)> {
+    decode_get_checked(b, key, at, has_time).ok().flatten()
 }
 
 #[inline]
@@ -1322,10 +1441,24 @@ impl BlockIterCore {
         self.flip = !self.flip;
         let ie = &r.index[i];
         if self.flip {
-            read_checksummed_into(&r.f, ie.offset, r.fc.as_ref(), encrypt::BLOCK_DATA, &mut self.buf_b)?;
+            read_checksummed_into(
+                &r.f,
+                ie.offset,
+                r.file_len,
+                r.fc.as_ref(),
+                encrypt::BLOCK_DATA,
+                &mut self.buf_b,
+            )?;
             self.active = ActiveBuf::BufB;
         } else {
-            read_checksummed_into(&r.f, ie.offset, r.fc.as_ref(), encrypt::BLOCK_DATA, &mut self.buf_a)?;
+            read_checksummed_into(
+                &r.f,
+                ie.offset,
+                r.file_len,
+                r.fc.as_ref(),
+                encrypt::BLOCK_DATA,
+                &mut self.buf_a,
+            )?;
             self.active = ActiveBuf::BufA;
         }
         self.pos = 0;
@@ -1419,7 +1552,8 @@ pub fn verify_file(path: &Path, cfg: Option<&EncryptionConfig>) -> Result<()> {
     let r = Reader::open(path, cfg, 0)?;
     let n = r.index.len();
     for (i, ie) in r.index.iter().enumerate() {
-        read_checksummed(&r.f, ie.offset, r.fc.as_ref(), encrypt::BLOCK_DATA).map_err(|e| {
+        read_checksummed(&r.f, ie.offset, r.file_len, r.fc.as_ref(), encrypt::BLOCK_DATA)
+            .map_err(|e| {
             let msg = format!("sst: {} block {}/{}: {}", path.display(), i, n, e);
             match e {
                 FazeError::Corrupt(_) => FazeError::Corrupt(msg),
@@ -1430,8 +1564,24 @@ pub fn verify_file(path: &Path, cfg: Option<&EncryptionConfig>) -> Result<()> {
             }
         })?;
     }
+    // CRC alone does not prove a block decodes; walk every entry so a
+    // CRC-valid but undecodable block fails verify the same way scans
+    // and point gets fail on it.
+    let mut it = r.iter();
+    while it.next_with(&r) {}
+    if let Some(e) = it.take_err() {
+        let msg = format!("sst: {}: {}", path.display(), e);
+        r.close();
+        return Err(match e {
+            FazeError::Corrupt(_) => FazeError::Corrupt(msg),
+            FazeError::Encrypted(_) => FazeError::Encrypted(msg),
+            FazeError::WrongKey(_) => FazeError::WrongKey(msg),
+            other => other,
+        });
+    }
     if r.bloom_len > 0 {
-        read_checksummed(&r.f, r.bloom_off, r.fc.as_ref(), encrypt::BLOCK_BLOOM).map_err(|e| {
+        read_checksummed(&r.f, r.bloom_off, r.file_len, r.fc.as_ref(), encrypt::BLOCK_BLOOM)
+            .map_err(|e| {
             let msg = format!("sst: {} bloom: {}", path.display(), e);
             match e {
                 FazeError::Corrupt(_) => FazeError::Corrupt(msg),

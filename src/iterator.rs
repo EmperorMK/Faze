@@ -1,12 +1,14 @@
 use std::sync::atomic::{AtomicBool, Ordering as AtomOrd};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 
 use crate::core::{Entry, EntryRef, FazeError, KIND_PUT, KIND_VPUT};
 use crate::db::DbInner;
 use crate::iter::{MergeIter, MergeSource, SourceIter, SstIterSource};
 use crate::memtable::OwnedMemIter;
+use crate::txn::ReadSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CurSource {
@@ -35,6 +37,14 @@ pub struct DbIterator {
     cur_src: CurSource,
 
     keys_only: bool,
+    /// Raw stored entries: value-log pointers are yielded
+    /// unresolved (kind KIND_VPUT, 16 byte pointer value) instead
+    /// of being dereferenced or emptied. For audit tooling that
+    /// accounts live pointers; normal readers never want this.
+    raw_vlog: bool,
+    /// Set for transaction iterators: every key yielded is
+    /// recorded in the transaction's read set.
+    read_tracker: Option<Arc<Mutex<ReadSet>>>,
     snap_id: u64,
     pinned: AtomicBool,
 }
@@ -57,6 +67,8 @@ impl DbIterator {
             cur_vlog: None,
             cur_src: CurSource::None,
             keys_only: false,
+            raw_vlog: false,
+            read_tracker: None,
             snap_id: 0,
             pinned: AtomicBool::new(false),
         }
@@ -71,12 +83,27 @@ impl DbIterator {
         if db.closed.load(AtomOrd::Acquire) {
             return Self::closed_err(FazeError::Closed);
         }
-        let at = db.visible_seq.load(AtomOrd::Acquire);
+        // Pin before assembling, atomically with the sequence
+        // capture: registering after assembly left a window where
+        // compaction could drop versions this iterator reads.
+        let (snap_id, at) = db.pin_snapshot();
         let mut it = Self::assemble(Arc::clone(&db), start, end, at, keys_only, Vec::new(), FxHashSet::default());
         if it.err.is_none() {
-            it.snap_id = db.register_snap(at);
+            it.snap_id = snap_id;
             it.pinned.store(true, AtomOrd::Release);
+        } else {
+            db.unregister_snap(snap_id);
         }
+        it
+    }
+
+    pub(crate) fn new_db_raw(
+        db: Arc<DbInner>,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> Self {
+        let mut it = Self::new_db(db, start, end, true);
+        it.raw_vlog = true;
         it
     }
 
@@ -87,14 +114,21 @@ impl DbIterator {
         at: u64,
         overlay: Vec<Entry>,
         hide: FxHashSet<Vec<u8>>,
+        read_tracker: Arc<Mutex<ReadSet>>,
     ) -> Self {
         if db.closed.load(AtomOrd::Acquire) {
             return Self::closed_err(FazeError::Closed);
         }
+        // Pin before assembling; the transaction pin covers the
+        // sequence until here, this pin covers the iterator's life.
+        let snap_id = db.register_snap(at);
         let mut it = Self::assemble(Arc::clone(&db), start, end, at, false, overlay, hide);
+        it.read_tracker = Some(read_tracker);
         if it.err.is_none() {
-            it.snap_id = db.register_snap(at);
+            it.snap_id = snap_id;
             it.pinned.store(true, AtomOrd::Release);
+        } else {
+            db.unregister_snap(snap_id);
         }
         it
     }
@@ -195,6 +229,8 @@ impl DbIterator {
             cur_vlog: None,
             cur_src: CurSource::None,
             keys_only,
+            raw_vlog: false,
+            read_tracker: None,
             snap_id: 0,
             pinned: AtomicBool::new(false),
         }
@@ -236,6 +272,7 @@ impl DbIterator {
             self.have = true;
             self.cur_vlog = None;
             self.cur_src = CurSource::Overlay(idx);
+            self.record_read();
             return true;
         }
         if !self.has_pend {
@@ -252,7 +289,14 @@ impl DbIterator {
             self.have = true;
         }
         self.cur_src = CurSource::Storage;
+        self.record_read();
         true
+    }
+
+    fn record_read(&self) {
+        if let Some(tracker) = &self.read_tracker {
+            tracker.lock().record_key(&self.last);
+        }
     }
 
     fn fetch(&mut self) -> bool {
@@ -290,7 +334,7 @@ impl DbIterator {
                 self.have = true;
                 continue;
             }
-            if e.kind == KIND_VPUT && !self.keys_only {
+            if e.kind == KIND_VPUT && !self.keys_only && !self.raw_vlog {
                 match db.deref_vlog_bytes(e.kind, e.value, e.key) {
                     Ok(v) => self.pend_vlog = Some(v),
                     Err(err) => {
@@ -322,7 +366,9 @@ impl DbIterator {
             }
             CurSource::Storage => {
                 let mut e = self.m.as_ref()?.entry();
-                if self.keys_only {
+                if self.raw_vlog {
+                    // Stored form, pointer unresolved.
+                } else if self.keys_only {
                     e.value = &[];
                 } else if let Some(ref v) = self.cur_vlog {
                     e.value = v;

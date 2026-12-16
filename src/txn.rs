@@ -8,9 +8,59 @@ use crate::core::{Entry, FazeError, Result, KIND_PUT, KIND_TOMB};
 use crate::db::DbInner;
 use crate::iterator::DbIterator;
 
+/// One predicate read: every key in the range was observed (or, for
+/// an iterator, will be observed) at the transaction's read
+/// sequence, so a concurrent write to any key in the range,
+/// including an insert of a key that did not exist, conflicts at
+/// commit. `scan` ranges are inclusive at the end, iterator ranges
+/// half-open, matching each API's bounds.
+#[derive(Clone)]
+pub(crate) struct ReadRange {
+    pub(crate) start: Option<Vec<u8>>,
+    pub(crate) end: Option<Vec<u8>>,
+    pub(crate) end_inclusive: bool,
+}
+
+impl ReadRange {
+    pub(crate) fn contains(&self, key: &[u8]) -> bool {
+        if let Some(start) = &self.start {
+            if key < start.as_slice() {
+                return false;
+            }
+        }
+        if let Some(end) = &self.end {
+            if self.end_inclusive {
+                if key > end.as_slice() {
+                    return false;
+                }
+            } else if key >= end.as_slice() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Keys and ranges a transaction has read. Shared with iterators
+/// the transaction hands out, so keys they yield land in the read
+/// set even though the iterator outlives the call that created it.
+/// Lock order: TxnInner first, then this, never the reverse.
+#[derive(Default)]
+pub(crate) struct ReadSet {
+    pub(crate) keys: FxHashSet<Vec<u8>>,
+    pub(crate) ranges: Vec<ReadRange>,
+}
+
+impl ReadSet {
+    pub(crate) fn record_key(&mut self, key: &[u8]) {
+        if !self.keys.contains(key) {
+            self.keys.insert(key.to_vec());
+        }
+    }
+}
+
 struct TxnInner {
     writes: FxHashMap<Vec<u8>, Entry>,
-    reads: FxHashSet<Vec<u8>>,
     /// Set once the transaction is finished: a commit attempt (successful
     /// or not), a rollback, or a commit against a closed DB. A finished
     /// transaction rejects every further operation instead of silently
@@ -28,12 +78,13 @@ pub struct Txn {
     snap_id: u64,
     registered: AtomicBool,
     inner: Mutex<TxnInner>,
+    read_set: Arc<Mutex<ReadSet>>,
 }
 
 impl Txn {
     pub(crate) fn new(db: Arc<DbInner>) -> Self {
-        let read_seq = db.visible_seq.load(AtomOrd::Acquire);
-        let snap_id = db.register_snap(read_seq);
+        // Capture and register atomically: see DbInner::pin_snapshot.
+        let (snap_id, read_seq) = db.pin_snapshot();
         Self {
             db,
             read_seq,
@@ -41,10 +92,10 @@ impl Txn {
             registered: AtomicBool::new(true),
             inner: Mutex::new(TxnInner {
                 writes: FxHashMap::default(),
-                reads: FxHashSet::default(),
                 done: false,
                 failed_conflict: false,
             }),
+            read_set: Arc::new(Mutex::new(ReadSet::default())),
         }
     }
 
@@ -63,7 +114,11 @@ impl Txn {
                 inner.failed_conflict = true;
             }
             inner.writes.clear();
-            inner.reads.clear();
+        }
+        {
+            let mut reads = self.read_set.lock();
+            reads.keys.clear();
+            reads.ranges.clear();
         }
         self.unregister();
     }
@@ -79,8 +134,11 @@ impl Txn {
     }
 
     #[inline]
-    pub(crate) fn buffer(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        let kind = if value.is_empty() { KIND_TOMB } else { KIND_PUT };
+    pub(crate) fn buffer(&self, key: &[u8], value: &[u8], kind: u8) -> Result<()> {
+        // Reject oversize at buffer time, before the transaction
+        // carries a write that can never commit. The batch total
+        // is validated again at commit.
+        self.db.validate_write(key.len(), value.len(), kind)?;
         let e = Entry {
             key: key.to_vec(),
             value: value.to_vec(),
@@ -100,24 +158,24 @@ impl Txn {
         Ok(())
     }
 
+    /// Buffer a write. An empty value is a real value, distinct
+    /// from a tombstone, matching DB::put and batch entries.
     pub fn set(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.buffer(key, value)
+        self.buffer(key, value, KIND_PUT)
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<()> {
-        self.buffer(key, &[])
+        self.buffer(key, &[], KIND_TOMB)
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Vec<u8>> {
         self.check_open()?;
         {
-            let mut inner = self.inner.lock();
+            let inner = self.inner.lock();
             if let Some(e) = inner.writes.get(key) {
                 let is_tomb = e.is_tomb();
                 let val = if is_tomb { Vec::new() } else { e.value.clone() };
-                if !inner.reads.contains(key) {
-                    inner.reads.insert(key.to_vec());
-                }
+                self.read_set.lock().record_key(key);
                 return if is_tomb {
                     Err(FazeError::NotFound)
                 } else {
@@ -126,12 +184,7 @@ impl Txn {
             }
         }
         let val = self.db.get_value_only(key, self.read_seq)?;
-        {
-            let mut inner = self.inner.lock();
-            if !inner.reads.contains(key) {
-                inner.reads.insert(key.to_vec());
-            }
-        }
+        self.read_set.lock().record_key(key);
         match val {
             Some(v) => Ok(v),
             None => Err(FazeError::NotFound),
@@ -141,7 +194,16 @@ impl Txn {
     pub fn scan(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<Vec<Entry>> {
         self.check_open()?;
         let base = self.db.scan_range(start, end, self.read_seq)?;
-        let mut inner = self.inner.lock();
+        let inner = self.inner.lock();
+        // Predicate read over the whole inclusive range, so an
+        // insert into a gap conflicts at commit (no phantoms),
+        // plus the exact keys observed below.
+        let mut reads = self.read_set.lock();
+        reads.ranges.push(ReadRange {
+            start: start.map(|s| s.to_vec()),
+            end: end.map(|e| e.to_vec()),
+            end_inclusive: true,
+        });
         let mut writes: Vec<Entry> = Vec::with_capacity(inner.writes.len());
         for e in inner.writes.values() {
             if let Some(s) = start {
@@ -163,9 +225,7 @@ impl Txn {
         let mut j = 0usize;
         while i < base.len() || j < writes.len() {
             if j >= writes.len() {
-                if !inner.reads.contains(base[i].key.as_slice()) {
-                    inner.reads.insert(base[i].key.clone());
-                }
+                reads.record_key(&base[i].key);
                 out.push(base[i].clone());
                 i += 1;
                 continue;
@@ -173,26 +233,20 @@ impl Txn {
             if i < base.len() {
                 match base[i].key.cmp(&writes[j].key) {
                     std::cmp::Ordering::Less => {
-                        if !inner.reads.contains(base[i].key.as_slice()) {
-                            inner.reads.insert(base[i].key.clone());
-                        }
+                        reads.record_key(&base[i].key);
                         out.push(base[i].clone());
                         i += 1;
                         continue;
                     }
                     std::cmp::Ordering::Equal => {
-                        if !inner.reads.contains(base[i].key.as_slice()) {
-                            inner.reads.insert(base[i].key.clone());
-                        }
+                        reads.record_key(&base[i].key);
                         i += 1;
                     }
                     std::cmp::Ordering::Greater => {}
                 }
             }
             let e = writes[j].clone();
-            if !inner.reads.contains(e.key.as_slice()) {
-                inner.reads.insert(e.key.clone());
-            }
+            reads.record_key(&e.key);
             j += 1;
             if !e.is_tomb() {
                 out.push(e);
@@ -229,6 +283,19 @@ impl Txn {
             }
         }
         overlay.sort_by(|a, b| a.key.cmp(&b.key));
+        // Predicate read over the iterator's half-open range,
+        // recorded at creation: a concurrent insert or update
+        // anywhere in the range conflicts at commit, even in a
+        // part the caller has not consumed yet. That is
+        // conservative (a partial iteration can conflict on a key
+        // it never reached) but never misses a phantom. Keys the
+        // iterator yields are also recorded exactly, through the
+        // shared read set.
+        self.read_set.lock().ranges.push(ReadRange {
+            start: start.map(|s| s.to_vec()),
+            end: end.map(|e| e.to_vec()),
+            end_inclusive: false,
+        });
         Ok(DbIterator::new_txn(
             Arc::clone(&self.db),
             start,
@@ -236,6 +303,7 @@ impl Txn {
             self.read_seq,
             overlay,
             hide,
+            Arc::clone(&self.read_set),
         ))
     }
 
@@ -244,7 +312,7 @@ impl Txn {
         while it.next() {
             if let Some(e) = it.entry() {
                 let key = e.key.to_vec();
-                self.buffer(&key, &[])?;
+                self.buffer(&key, &[], KIND_TOMB)?;
             }
         }
         if let Some(e) = it.take_err() {
@@ -253,14 +321,57 @@ impl Txn {
         Ok(())
     }
 
+    /// True when any write key, read key, or read range was
+    /// claimed by a write after this transaction's read sequence.
+    /// The conflict map retains every claim newer than the oldest
+    /// snapshot pin, and this transaction's pin is registered, so
+    /// no claim that could conflict here has been pruned. Range
+    /// validation scans the retained claims once.
+    fn has_conflict(
+        &self,
+        cm: &crate::db::CommitState,
+        entries: &[Entry],
+        reads: &ReadSet,
+    ) -> bool {
+        for e in entries {
+            if let Some(&s) = cm.conflicts.get(e.key.as_slice()) {
+                if s > self.read_seq {
+                    return true;
+                }
+            }
+        }
+        for k in &reads.keys {
+            if let Some(&s) = cm.conflicts.get(k.as_slice()) {
+                if s > self.read_seq {
+                    return true;
+                }
+            }
+        }
+        if !reads.ranges.is_empty() {
+            for (k, &s) in &cm.conflicts {
+                if s > self.read_seq && reads.ranges.iter().any(|r| r.contains(k)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Commit the transaction. A commit attempt finishes the
     /// transaction whether it succeeds or fails: the snapshot pin is
     /// released on every path, and any later operation errors (a
     /// retried commit after a conflict reports Conflict again, every
     /// other use after finishing reports Closed). Nothing is applied
     /// by a retried commit.
+    ///
+    /// Read-only transactions validate their reads too: committing
+    /// one whose read keys or ranges changed underneath it returns
+    /// Conflict, so a caller can rely on the reads still being
+    /// current at commit. Reads recorded after commit (an iterator
+    /// consumed past it) are not validated; consume iterators
+    /// before committing.
     pub fn commit(&self) -> Result<()> {
-        let (mut entries, read_set) = {
+        let (mut entries, reads) = {
             let mut inner = self.inner.lock();
             if inner.done {
                 return Err(if inner.failed_conflict {
@@ -278,36 +389,40 @@ impl Txn {
                 self.unregister();
                 return Err(FazeError::Closed);
             }
-            if inner.writes.is_empty() {
-                drop(inner);
-                self.unregister();
-                return Ok(());
-            }
             let mut entries: Vec<Entry> = inner.writes.drain().map(|(_, v)| v).collect();
             entries.sort_by(|a, b| a.key.cmp(&b.key));
-            let read_set: Vec<Vec<u8>> = inner.reads.drain().collect();
-            (entries, read_set)
+            let reads = std::mem::take(&mut *self.read_set.lock());
+            (entries, reads)
         };
+
+        if entries.is_empty() {
+            // Read-only commit: validate the read set and ranges
+            // instead of reporting success over stale reads.
+            let conflict = {
+                let cm = self.db.commit_mu.lock();
+                self.has_conflict(&cm, &entries, &reads)
+            };
+            if conflict {
+                self.finish(true);
+                return Err(FazeError::Conflict);
+            }
+            self.finish(false);
+            return Ok(());
+        }
+
+        // Whole-batch size check before claiming a sequence or
+        // conflict records: an oversize batch applies nothing.
+        if let Err(e) = self.db.validate_batch(&entries) {
+            self.finish(false);
+            return Err(e);
+        }
 
         let seq = {
             let mut cm = self.db.commit_mu.lock();
-            for e in &entries {
-                if let Some(&s) = cm.conflicts.get(e.key.as_slice()) {
-                    if s > self.read_seq {
-                        drop(cm);
-                        self.finish(true);
-                        return Err(FazeError::Conflict);
-                    }
-                }
-            }
-            for k in &read_set {
-                if let Some(&s) = cm.conflicts.get(k.as_slice()) {
-                    if s > self.read_seq {
-                        drop(cm);
-                        self.finish(true);
-                        return Err(FazeError::Conflict);
-                    }
-                }
+            if self.has_conflict(&cm, &entries, &reads) {
+                drop(cm);
+                self.finish(true);
+                return Err(FazeError::Conflict);
             }
             let seq = self.db.seq.fetch_add(1, AtomOrd::AcqRel);
             for e in &mut entries {

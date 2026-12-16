@@ -179,11 +179,16 @@ pub fn verify(dir: &Path, cfg: Option<&EncryptionConfig>) -> Result<Vec<FileStat
                 };
                 let key = fid.to_string();
                 if let Some(live) = live_unseen.get(&key).copied() {
-                    if live > good {
+                    // Live counts are plaintext value bytes, so the
+                    // honest ceiling is the plaintext capacity of
+                    // the full frames, not their raw extent (which
+                    // includes frame headers and seal overhead).
+                    let capacity = vlog::probe_live_capacity(dir, fid, cfg).unwrap_or(good);
+                    if live > capacity {
                         st.ok = false;
                         st.err = Some(FazeError::Other(format!(
-                            "manifest claims {} live bytes but the file holds {} in full frames",
-                            live, good
+                            "manifest claims {} live bytes but the file holds {} plaintext bytes in full frames",
+                            live, capacity
                         )));
                     }
                     live_unseen.remove(&key);
@@ -213,9 +218,14 @@ pub fn verify(dir: &Path, cfg: Option<&EncryptionConfig>) -> Result<Vec<FileStat
 }
 
 /// Repair mode: clamp the manifest's live vlog counts to what the files
-/// actually hold, dropping entries whose files are gone or unreadable,
+/// actually hold, dropping entries whose files are definitively gone,
 /// and rewrite the manifest when anything changed. Returns one line per
 /// action taken (empty when the manifest is already consistent).
+///
+/// Any other probe failure (missing or wrong key, IO error, corrupt
+/// header) aborts repair with that error and leaves the manifest
+/// untouched: dropping the entry would mark live vlog bytes as dead
+/// and invite garbage collection of data that is still referenced.
 pub fn repair(dir: &Path, cfg: Option<&EncryptionConfig>) -> Result<Vec<String>> {
     let mut acts: Vec<String> = Vec::new();
     let mut m = read_manifest(dir, cfg)
@@ -232,14 +242,19 @@ pub fn repair(dir: &Path, cfg: Option<&EncryptionConfig>) -> Result<Vec<String>>
                 continue;
             }
         };
-        match vlog::probe_file(dir, fid, cfg) {
-            Ok(good) => {
+        match vlog::probe_live_capacity(dir, fid, cfg) {
+            Ok(capacity) => {
+                // Clamp in the unit live counts are kept in
+                // (plaintext value bytes). Clamping to the raw
+                // frame extent left header and seal overhead in
+                // the count, a residue no later drop could subtract,
+                // so the file could never be reclaimed.
                 let live = m.vlog_live[&k];
-                if live > good {
-                    m.vlog_live.insert(k.clone(), good);
+                if live > capacity {
+                    m.vlog_live.insert(k.clone(), capacity);
                     acts.push(format!(
-                        "vlog-{}: clamped live bytes {} -> {} (what the file actually holds)",
-                        k, live, good
+                        "vlog-{}: clamped live bytes {} -> {} (plaintext bytes the file actually holds)",
+                        k, live, capacity
                     ));
                     changed = true;
                 }
@@ -250,9 +265,27 @@ pub fn repair(dir: &Path, cfg: Option<&EncryptionConfig>) -> Result<Vec<String>>
                 changed = true;
             }
             Err(e) => {
-                m.vlog_live.remove(&k);
-                acts.push(format!("vlog-{}: file unreadable ({}), entry dropped", k, e));
-                changed = true;
+                // Not proof of absence: keep the entry and fail without
+                // rewriting the manifest, so no earlier clamp or drop
+                // from this run is persisted either.
+                return Err(match e {
+                    FazeError::Corrupt(msg) => {
+                        FazeError::Corrupt(format!("vlog-{}: {}", k, msg))
+                    }
+                    FazeError::Format(msg) => {
+                        FazeError::Format(format!("vlog-{}: {}", k, msg))
+                    }
+                    FazeError::Encrypted(msg) => {
+                        FazeError::Encrypted(format!("vlog-{}: {}", k, msg))
+                    }
+                    FazeError::WrongKey(msg) => {
+                        FazeError::WrongKey(format!("vlog-{}: {}", k, msg))
+                    }
+                    FazeError::Other(msg) => {
+                        FazeError::Other(format!("vlog-{}: {}", k, msg))
+                    }
+                    other => other,
+                });
             }
         }
     }

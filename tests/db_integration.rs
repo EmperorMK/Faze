@@ -405,36 +405,24 @@ fn test_randomized_model_btreemap_equivalence() {
 }
 
 #[test]
-fn test_go_rust_on_disk_bidirectional_interop() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let go_bin_dir = TempDir::new().unwrap();
-    let go_cli = go_bin_dir.path().join("faze-go");
-
-    // Build Go CLI using standard toolchain if available
-    let build = Command::new("go")
-        .args(["build", "-o"])
-        .arg(&go_cli)
-        .arg("./cmd/faze")
-        .current_dir(&manifest_dir)
-        .output();
-    let Ok(build) = build else {
-        return; // Go not in PATH; skip cleanly
-    };
-    if !build.status.success() {
-        panic!(
-            "go build failed: {}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-    }
+fn test_cli_library_on_disk_bidirectional_interop() {
+    // The Go implementation and its ./cmd/faze CLI are gone from
+    // this repository, so the old Go/Rust interop test could only
+    // skip (no Go toolchain) or panic (toolchain present, package
+    // missing). The same on-disk contract is exercised against
+    // the real faze CLI binary instead: encrypted writes through
+    // one surface must read, update, compact, and verify through
+    // the other, with no silent skip.
+    let cli = PathBuf::from(env!("CARGO_BIN_EXE_faze"));
 
     let db_dir = TempDir::new().unwrap();
     let keyfile = TempDir::new().unwrap();
     let kf = keyfile.path().join("master.key");
     fs::write(&kf, b"interop-master-key-987654321").unwrap();
 
-    // 1. Write in Go (including encrypted!)
-    for (k, v) in [("from-go-1", "alpha"), ("from-go-2", "beta"), ("shared", "go-v1")] {
-        let out = Command::new(&go_cli)
+    // 1. Write via the CLI (including encrypted!)
+    for (k, v) in [("from-cli-1", "alpha"), ("from-cli-2", "beta"), ("shared", "cli-v1")] {
+        let out = Command::new(&cli)
             .args(["--dir"])
             .arg(db_dir.path())
             .args(["--keyfile"])
@@ -442,10 +430,10 @@ fn test_go_rust_on_disk_bidirectional_interop() {
             .args(["put", k, v])
             .output()
             .unwrap();
-        assert!(out.status.success(), "go put failed: {:?}", out);
+        assert!(out.status.success(), "cli put failed: {:?}", out);
     }
 
-    // 2. Open, read, update, compact in Rust
+    // 2. Open, read, update, compact via the library
     let cfg = Arc::new(EncryptionConfig::new(b"interop-master-key-987654321").unwrap());
     let d = DB::open(Options {
         dir: db_dir.path().to_path_buf(),
@@ -454,16 +442,16 @@ fn test_go_rust_on_disk_bidirectional_interop() {
         ..Default::default()
     })
     .unwrap();
-    assert_eq!(d.get(b"from-go-1").unwrap(), b"alpha");
-    assert_eq!(d.get(b"from-go-2").unwrap(), b"beta");
+    assert_eq!(d.get(b"from-cli-1").unwrap(), b"alpha");
+    assert_eq!(d.get(b"from-cli-2").unwrap(), b"beta");
     d.put(b"shared", b"rust-v2").unwrap();
     d.put(b"from-rust-1", b"gamma").unwrap();
-    d.delete(b"from-go-2").unwrap();
+    d.delete(b"from-cli-2").unwrap();
     d.compact_full();
     d.close().unwrap();
 
-    // 3. Verify & read back in Go
-    let ver = Command::new(&go_cli)
+    // 3. Verify and read back via the CLI
+    let ver = Command::new(&cli)
         .args(["--dir"])
         .arg(db_dir.path())
         .args(["--keyfile"])
@@ -473,12 +461,12 @@ fn test_go_rust_on_disk_bidirectional_interop() {
         .unwrap();
     assert!(
         ver.status.success(),
-        "go verify failed: {}\n{}",
+        "cli verify failed: {}\n{}",
         String::from_utf8_lossy(&ver.stdout),
         String::from_utf8_lossy(&ver.stderr)
     );
 
-    let g1 = Command::new(&go_cli)
+    let g1 = Command::new(&cli)
         .args(["--dir"])
         .arg(db_dir.path())
         .args(["--keyfile"])
@@ -489,12 +477,12 @@ fn test_go_rust_on_disk_bidirectional_interop() {
     assert!(g1.status.success());
     assert_eq!(String::from_utf8_lossy(&g1.stdout).trim(), "rust-v2");
 
-    let g2 = Command::new(&go_cli)
+    let g2 = Command::new(&cli)
         .args(["--dir"])
         .arg(db_dir.path())
         .args(["--keyfile"])
         .arg(&kf)
-        .args(["get", "from-go-2"])
+        .args(["get", "from-cli-2"])
         .output()
         .unwrap();
     assert!(!g2.status.success());

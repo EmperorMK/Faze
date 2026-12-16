@@ -10,46 +10,125 @@ use crate::memtable::Memtable;
 use crate::sst;
 
 impl DbInner {
-    pub(crate) fn run_compaction(self: &Arc<Self>) {
-        for _ in 0..self.opts.max_compaction_passes {
-            if !self.compact_one() {
-                return;
-            }
+    /// Background compaction entry point. A failed pass stops the
+    /// run immediately instead of hot-retrying up to
+    /// max_compaction_passes times against the same corrupt file,
+    /// and a run that starts inside a failure backoff does not
+    /// retry at all. The compaction loop waits the backoff out.
+    pub(crate) fn run_compaction(self: &Arc<Self>) -> Result<()> {
+        if !self.compaction_backoff_remaining().is_zero() {
+            return Err(crate::core::FazeError::Other(
+                "faze: compaction backing off after a failure".into(),
+            ));
         }
+        self.run_compaction_inner()
     }
 
-    pub(crate) fn compact_one(self: &Arc<Self>) -> bool {
-        let l0 = self.mu.read().levels[0].len();
-        if l0 >= self.opts.l0_trigger {
+    /// Compaction for close: one attempt regardless of backoff,
+    /// still stopping at the first failure.
+    pub(crate) fn run_compaction_forced(self: &Arc<Self>) -> Result<()> {
+        self.run_compaction_inner()
+    }
+
+    fn run_compaction_inner(self: &Arc<Self>) -> Result<()> {
+        for _ in 0..self.opts.max_compaction_passes {
+            if !self.compact_one()? {
+                // A previous compaction may have failed only the
+                // manifest save, leaving nothing pending. Save the
+                // manifest so the retry heals the gap and the
+                // recorded error can clear.
+                let compaction_error_pending =
+                    self.bg.lock().last_compaction_error.is_some();
+                if compaction_error_pending {
+                    let mut st = self.mu.write();
+                    self.save_manifest_locked(&mut st).map_err(|e| {
+                        crate::core::FazeError::Other(format!(
+                            "faze: compaction manifest: {}",
+                            e
+                        ))
+                    })?;
+                    drop(st);
+                    self.clear_compaction_error();
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compaction_pending(&self) -> bool {
+        let st = self.mu.read();
+        if st.levels.len() > 1 && st.levels[0].len() >= self.opts.l0_trigger {
+            return true;
+        }
+        let bottom_from = st.levels.len().saturating_sub(1);
+        (1..bottom_from).any(|lv| st.levels[lv].len() >= self.opts.level_ratio)
+    }
+
+    pub(crate) fn compact_one(self: &Arc<Self>) -> Result<bool> {
+        // Use the actual manifest levels, not opts.max_level: a
+        // database created with more levels and reopened with a
+        // smaller max_level still has data in the deeper levels,
+        // and they must keep compacting (and keep their
+        // tombstones) until they are truly the bottom.
+        let (l0, num_levels) = {
+            let st = self.mu.read();
+            (st.levels[0].len(), st.levels.len())
+        };
+        if num_levels > 1 && l0 >= self.opts.l0_trigger {
             if l0 > 4 * self.opts.l0_trigger {
                 self.logf(&format!(
                     "WARN: l0 holds {} file(s), 4x the L0Trigger of {}; writes are outrunning compaction and tombstones will stall at the top",
                     l0, self.opts.l0_trigger
                 ));
             }
-            self.compact(0, l0);
-            return true;
+            self.compact(0, l0)?;
+            return Ok(true);
         }
-        let max_lv = self.opts.max_level.saturating_sub(1);
-        for lv in 1..max_lv {
+        let bottom_from = num_levels.saturating_sub(1);
+        for lv in 1..bottom_from {
             let n = self.mu.read().levels[lv].len();
             if n >= self.opts.level_ratio {
-                self.compact(lv, 1);
-                return true;
+                self.compact(lv, 1)?;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
-    pub(crate) fn compact(self: &Arc<Self>, from: usize, take: usize) {
+    /// Merge `take` oldest files from level `from` into the next
+    /// level. Failures are recorded for Stats (count, last error,
+    /// backoff) and returned, never swallowed.
+    pub(crate) fn compact(self: &Arc<Self>, from: usize, take: usize) -> Result<()> {
+        match self.compact_inner(from, take) {
+            Ok(true) => {
+                self.clear_compaction_error();
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(e) => {
+                self.record_compaction_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    fn compact_inner(self: &Arc<Self>, from: usize, take: usize) -> Result<bool> {
         self.logf(&format!(
             "compaction: merging {} file(s) from level {}",
             take, from
         ));
         let _cl = self.compact_lock.lock();
 
-        let (src_files, next) = {
+        let (src_files, next, num_levels) = {
             let st = self.mu.read();
+            if from + 1 >= st.levels.len() {
+                return Err(crate::core::FazeError::Other(format!(
+                    "faze: compaction from level {} has no destination level ({} level(s) in the manifest)",
+                    from,
+                    st.levels.len()
+                )));
+            }
             let mut src_files = st.levels[from].clone();
             // Oldest first (file ids are zero-padded, so name order is age
             // order). A partial compaction must merge the oldest files: L0 is
@@ -61,31 +140,35 @@ impl DbInner {
             if src_files.len() > take {
                 src_files.truncate(take);
             }
-            let next = if from + 1 < st.levels.len() {
-                st.levels[from + 1].clone()
-            } else {
-                Vec::new()
-            };
-            (src_files, next)
+            let next = st.levels[from + 1].clone();
+            (src_files, next, st.levels.len())
         };
+        if src_files.is_empty() {
+            return Ok(false);
+        }
 
         let mut guards: Vec<ReaderGuard> = Vec::with_capacity(src_files.len() + next.len());
         for f in &src_files {
-            match self.reader(f) {
-                Ok(g) => guards.push(g),
-                Err(_) => return,
-            }
+            let g = self.reader(f).map_err(|e| {
+                crate::core::FazeError::Other(format!(
+                    "faze: compaction cannot open {}: {}",
+                    f, e
+                ))
+            })?;
+            guards.push(g);
         }
-        let Ok((next_guards, picked_names)) = self.pick_overlapping(&next, &src_files) else {
-            return;
-        };
+        let (next_guards, picked_names) = self.pick_overlapping(&next, &src_files)?;
         guards.extend(next_guards);
 
         let min_snap = self.min_active_seq();
-        let bottom = from + 1 >= self.opts.max_level - 1;
-        let Ok((outputs, drops)) = self.merge_into(guards, min_snap, bottom) else {
-            return;
-        };
+        // Bottom means the destination is the deepest level that
+        // actually exists in the manifest. Trusting
+        // opts.max_level here dropped tombstones one level too
+        // early when a database was reopened with a smaller
+        // max_level, resurrecting older values still sitting in
+        // the deeper levels below.
+        let bottom = from + 1 >= num_levels - 1;
+        let (outputs, drops) = self.merge_into(guards, min_snap, bottom)?;
 
         let removed: HashSet<String> = {
             let mut st = self.mu.write();
@@ -95,20 +178,18 @@ impl DbInner {
             for f in &src_files {
                 removed.insert(f.clone());
             }
-            if from + 1 < st.levels.len() {
-                let mut kept = Vec::with_capacity(st.levels[from + 1].len());
-                let old_next = std::mem::take(&mut st.levels[from + 1]);
-                for f in old_next {
-                    if picked_set.contains(f.as_str()) {
-                        removed.insert(f);
-                    } else {
-                        kept.push(f);
-                    }
+            let mut kept = Vec::with_capacity(st.levels[from + 1].len());
+            let old_next = std::mem::take(&mut st.levels[from + 1]);
+            for f in old_next {
+                if picked_set.contains(f.as_str()) {
+                    removed.insert(f);
+                } else {
+                    kept.push(f);
                 }
-                kept.extend(outputs);
-                kept.sort_unstable();
-                st.levels[from + 1] = kept;
             }
+            kept.extend(outputs);
+            kept.sort_unstable();
+            st.levels[from + 1] = kept;
             let old_from = std::mem::take(&mut st.levels[from]);
             let mut kept0 = Vec::with_capacity(old_from.len());
             for f in old_from {
@@ -121,15 +202,19 @@ impl DbInner {
             if from >= 1 {
                 self.bump_level_gen(from);
             }
-            if let Err(e) = self.save_manifest_locked(&mut st) {
-                eprintln!("faze: compaction manifest: {}", e);
-                return;
-            }
+            // On a manifest failure the in-memory set is ahead of
+            // disk and the source files are not deleted, so a crash
+            // recovers the old set from the manifest and the next
+            // successful save heals the gap. Surface it and let
+            // the backoff retry handle it.
+            self.save_manifest_locked(&mut st).map_err(|e| {
+                crate::core::FazeError::Other(format!("faze: compaction manifest: {}", e))
+            })?;
             removed
         };
-        // Reached only when the manifest save above succeeded (it returns
-        // early otherwise): the merged output is now the durable live set,
-        // so the shadowed entries' vlog references may be dropped.
+        // Reached only when the manifest save above succeeded: the
+        // merged output is now the durable live set, so the
+        // shadowed entries' vlog references may be dropped.
         self.apply_vlog_drops(&drops);
 
         let dead: Vec<_> = {
@@ -152,6 +237,7 @@ impl DbInner {
             let _ = fs::remove_file(self.opts.dir.join(f));
         }
         self.maybe_compact();
+        Ok(true)
     }
 
     pub fn compact_full(self: &Arc<Self>) {
@@ -161,15 +247,22 @@ impl DbInner {
             st.imms.insert(0, live);
             st.mem_vlog_ref = 0;
         }
-        self.flush_oldest();
-        let max_from = self.opts.max_level.saturating_sub(1);
+        let _ = self.flush_oldest();
+        // Actual manifest levels again: a full compaction must
+        // reach the real bottom even when reopened with a smaller
+        // max_level than the database was created with.
+        let max_from = self.mu.read().levels.len().saturating_sub(1);
         for from in 0..max_from {
             loop {
                 let n = self.mu.read().levels[from].len();
                 if n == 0 {
                     break;
                 }
-                self.compact(from, n);
+                if self.compact(from, n).is_err() {
+                    // Recorded for Stats; do not hot-retry the same
+                    // failing merge inside an explicit full pass.
+                    return;
+                }
                 let after = self.mu.read().levels[from].len();
                 if after >= n {
                     break;
@@ -259,6 +352,14 @@ impl DbInner {
         let mut drop_rest = false;
         let mut prev_seq = 0u64;
         let mut drops: Vec<VLogPtr> = Vec::new();
+        // Value-log pointers kept for the current key. The same
+        // entry can exist in two files at once (a WAL record
+        // replayed into the memtable after its flush already
+        // landed, then flushed again), sharing one counted
+        // reference. Dropping the duplicate copy must not
+        // decrement that reference while the kept copy still
+        // points into the file.
+        let mut kept_ptrs: Vec<VLogPtr> = Vec::new();
         let now = now_unix_nanos();
 
         let finish_writer =
@@ -280,6 +381,7 @@ impl DbInner {
                 have_last = true;
                 drop_rest = false;
                 prev_seq = e.seq;
+                kept_ptrs.clear();
                 if bottom && e.is_tomb() {
                     Self::collect_vlog_drop(e.kind, e.value, &mut drops);
                     drop_rest = true;
@@ -292,23 +394,41 @@ impl DbInner {
                 }
             } else {
                 if drop_rest || prev_seq <= min_snap {
-                    if e.is_tomb() {
-                    }
-                    Self::collect_vlog_drop(e.kind, e.value, &mut drops);
+                    Self::collect_vlog_drop_unless_kept(
+                        e.kind,
+                        e.value,
+                        &kept_ptrs,
+                        &mut drops,
+                    );
                     drop_rest = true;
                     continue;
                 }
                 prev_seq = e.seq;
             }
+            if e.kind == crate::core::KIND_VPUT {
+                if let Some(ptr) = VLogPtr::parse(e.value) {
+                    kept_ptrs.push(ptr);
+                }
+            }
 
             if writer.is_none() || (is_new_key && bytes >= self.opts.sst_max_size) {
-                finish_writer(&mut writer, &mut outputs)?;
+                if let Err(err) = finish_writer(&mut writer, &mut outputs) {
+                    self.remove_merge_outputs(&writer, &outputs);
+                    return Err(err);
+                }
                 let name = self.next_file_id();
-                let w = sst::Writer::create(
+                let w = match sst::Writer::create(
                     &self.opts.dir.join(&name),
                     self.opts.block_size,
                     self.enc.as_deref(),
-                )?;
+                ) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        let _ = fs::remove_file(self.opts.dir.join(&name));
+                        self.remove_merge_outputs(&writer, &outputs);
+                        return Err(err);
+                    }
+                };
                 writer = Some((w, name));
                 bytes = 0;
             }
@@ -318,10 +438,29 @@ impl DbInner {
             }
         }
         if let Some(err) = m.take_err() {
+            // A corrupt source must not leave a partial output
+            // behind for every backed-off retry to pile up.
+            self.remove_merge_outputs(&writer, &outputs);
             return Err(err);
         }
-        finish_writer(&mut writer, &mut outputs)?;
+        if let Err(err) = finish_writer(&mut writer, &mut outputs) {
+            self.remove_merge_outputs(&writer, &outputs);
+            return Err(err);
+        }
         Ok((outputs, drops))
+    }
+
+    fn remove_merge_outputs(
+        &self,
+        writer: &Option<(sst::Writer, String)>,
+        outputs: &[String],
+    ) {
+        if let Some((_, name)) = writer {
+            let _ = fs::remove_file(self.opts.dir.join(name));
+        }
+        for name in outputs {
+            let _ = fs::remove_file(self.opts.dir.join(name));
+        }
     }
 
     pub(crate) fn prune_conflicts_locked(&self, cm: &mut crate::db::CommitState) {
